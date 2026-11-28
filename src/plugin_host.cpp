@@ -2,6 +2,7 @@
 #define MHW_RNG_EXPORTS
 #endif
 #include "plugin_host.h"
+#include "console_core.h"
 #include "log_config.h"
 #include "peer_beacon.h"
 #include "rng_engine.h"
@@ -156,6 +157,27 @@ std::vector<RegisteredLifecycleHook>  g_lifecycleHooks;
 std::vector<RegisteredMainThreadTick> g_mainTicks;
 std::vector<RegisteredEventSub>       g_eventSubs;
 ServiceSlot                           g_services[kMaxServices]{};
+std::vector<MhwRngPluginId>           g_autoReseedSuppressors;
+std::atomic<std::uint32_t>            g_autoReseedSuppressCount{0U};
+
+bool __fastcall Host_SetAutoReseedSuppressed(MhwRngPluginId selfId, bool suppressed) {
+    std::lock_guard<std::mutex> rlk(g_registryMx);
+    auto it = std::find(g_autoReseedSuppressors.begin(), g_autoReseedSuppressors.end(), selfId);
+    if (suppressed) {
+        if (it == g_autoReseedSuppressors.end()) {
+            g_autoReseedSuppressors.push_back(selfId);
+        }
+    } else if (it != g_autoReseedSuppressors.end()) {
+        g_autoReseedSuppressors.erase(it);
+    }
+    g_autoReseedSuppressCount.store(static_cast<std::uint32_t>(g_autoReseedSuppressors.size()),
+                                    std::memory_order_release);
+    return true;
+}
+
+bool __fastcall Host_IsAutoReseedSuppressed() {
+    return g_autoReseedSuppressCount.load(std::memory_order_acquire) > 0U;
+}
 
 std::string LowerAscii(std::string s) {
     for (char& c : s) {
@@ -373,6 +395,31 @@ std::uint32_t EmitEventInternal(MhwRngPluginId selfId,
     } depthGuard(tls_emitDepth);
 
     const std::string topicLow = LowerAscii(topic);
+
+    // Kernel per-quest auto-reseed runs strictly OUTSIDE `g_registryMx` and BEFORE external
+    // `mhw.world.quest_enter` subscribers so plugins observe the freshly rolled MasterSeed/Epoch.
+    if (topicLow == "mhw.world.quest_enter" &&
+        rng::IsAutoReseedOnQuestEnabled() &&
+        !Host_IsAutoReseedSuppressed() &&
+        MhwRng_IsTakeoverEnabled()) {
+        const std::uint64_t nextSeed = rng::GenerateEntropySeed64();
+        MhwRng_SetMasterSeed(nextSeed, true);
+        const std::uint64_t ep = MhwRng_GetEpoch();
+        app::Log("auto_reseed: quest_enter -> MasterSeed=%llu (0x%016llX) | Epoch=%llu",
+                 static_cast<unsigned long long>(nextSeed),
+                 static_cast<unsigned long long>(nextSeed),
+                 static_cast<unsigned long long>(ep));
+        char noteBuf[160]{};
+        const bool en = app::IsEnglish();
+        std::snprintf(noteBuf, sizeof(noteBuf),
+                      en ? "[RNG] Auto-reseed (quest): MasterSeed = %llu (0x%016llX) | Epoch %llu"
+                         : u8"[RNG] \u4efb\u52a1\u81ea\u52a8\u6362\u79cd: MasterSeed = %llu (0x%016llX) | \u7b2c %llu \u8f6e",
+                      static_cast<unsigned long long>(nextSeed),
+                      static_cast<unsigned long long>(nextSeed),
+                      static_cast<unsigned long long>(ep));
+        console::PushOutputLine(noteBuf);
+    }
+
     InFlightHostGuard guard;
     std::vector<RegisteredEventSub> matched;
     {
@@ -543,6 +590,11 @@ void UnloadByIdLifecycleLocked(MhwRngPluginId targetId) {
             std::remove_if(g_eventSubs.begin(), g_eventSubs.end(),
                            [&](const RegisteredEventSub& s) { return s.ownerId == p.id; }),
             g_eventSubs.end());
+        g_autoReseedSuppressors.erase(
+            std::remove(g_autoReseedSuppressors.begin(), g_autoReseedSuppressors.end(), p.id),
+            g_autoReseedSuppressors.end());
+        g_autoReseedSuppressCount.store(static_cast<std::uint32_t>(g_autoReseedSuppressors.size()),
+                                        std::memory_order_release);
     }
     // Wait for any in-flight non-hot-path callbacks (Lifecycle / MainThreadTick / CustomEvent / QuerySiteMeta / FormatSlotCustom)
     // before invoking Shutdown or FreeLibrary on the shadow DLL.
@@ -1262,6 +1314,13 @@ void Init(std::uintptr_t exeBase,
     g_hostApi.UnregisterService            = &Host_UnregisterService;
     g_hostApi.AcquireService               = &Host_AcquireService;
     g_hostApi.ReleaseService               = &Host_ReleaseService;
+
+    // v3.6 entropy & quest auto-reseed control extensions
+    g_hostApi.GenerateRandomSeed           = &MhwRng_GenerateRandomSeed;
+    g_hostApi.SetAutoReseedOnQuest         = &MhwRng_SetAutoReseedOnQuest;
+    g_hostApi.IsAutoReseedOnQuestEnabled   = &MhwRng_IsAutoReseedOnQuestEnabled;
+    g_hostApi.SetAutoReseedSuppressed      = &Host_SetAutoReseedSuppressed;
+    g_hostApi.IsAutoReseedSuppressed       = &Host_IsAutoReseedSuppressed;
 }
 
 void ShutdownAll() {
@@ -1274,6 +1333,11 @@ void ShutdownAll() {
             tailId = g_plugins.back().id;
         }
         UnloadByIdLifecycleLocked(tailId);
+    }
+    {
+        std::lock_guard<std::mutex> rlk(g_registryMx);
+        g_autoReseedSuppressors.clear();
+        g_autoReseedSuppressCount.store(0U, std::memory_order_release);
     }
     CleanupStaleShadowFiles();
 }
@@ -1655,6 +1719,51 @@ const MhwRngHostApi* GetHostApiTable() noexcept {
     return &g_hostApi;
 }
 
+bool SetAutoReseedSuppressed(MhwRngPluginId ownerId, bool suppressed) noexcept {
+    return Host_SetAutoReseedSuppressed(ownerId, suppressed);
+}
+
+bool IsAutoReseedSuppressed() noexcept {
+    return Host_IsAutoReseedSuppressed();
+}
+
+std::string FormatAutoReseedSuppressors() {
+    std::lock_guard<std::mutex> rlk(g_registryMx);
+    std::string out;
+    for (MhwRngPluginId id : g_autoReseedSuppressors) {
+        if (!out.empty()) out += ",";
+        if (id == kMhwRngPluginIdKernel) {
+            out += "kernel";
+            continue;
+        }
+        bool found = false;
+        for (const auto& p : g_plugins) {
+            if (p.id == id) {
+                out += p.shortName;
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            out += "#" + std::to_string(id);
+        }
+    }
+    return out;
+}
+
+bool HasService(const char* serviceName) {
+    if (!serviceName || serviceName[0] == '\0') return false;
+    const std::string low = LowerAscii(serviceName);
+    std::lock_guard<std::mutex> rlk(g_registryMx);
+    for (std::size_t i = 0U; i < kMaxServices; ++i) {
+        const ServiceSlot& s = g_services[i];
+        if (s.occupied && !s.draining && std::strcmp(s.name, low.c_str()) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 } // namespace plugin_host
 
 MHW_RNG_API const MhwRngHostApi* MhwRng_GetHostApi() {
@@ -1663,4 +1772,12 @@ MHW_RNG_API const MhwRngHostApi* MhwRng_GetHostApi() {
 
 MHW_RNG_API void MhwRng_PumpMainThreadTicks() {
     plugin_host::DispatchMainThreadTicks();
+}
+
+MHW_RNG_API bool MhwRng_SetAutoReseedSuppressed(MhwRngPluginId ownerId, bool suppressed) {
+    return plugin_host::SetAutoReseedSuppressed(ownerId, suppressed);
+}
+
+MHW_RNG_API bool MhwRng_IsAutoReseedSuppressed() {
+    return plugin_host::IsAutoReseedSuppressed();
 }

@@ -177,23 +177,50 @@ bool HandleCommandLineInternal(const char* rawLine, bool requirePrefix, int exec
             }
         }
         const auto plugins = plugin_host::ListLoadedPlugins();
+        const bool autoReseed = rng::IsAutoReseedOnQuestEnabled();
+        const bool suppressed = plugin_host::IsAutoReseedSuppressed();
+        std::string reseedTag;
+        if (autoReseed || suppressed) {
+            const std::string lockers = suppressed ? plugin_host::FormatAutoReseedSuppressors() : std::string();
+            if (en) {
+                if (autoReseed && suppressed) {
+                    reseedTag = " | AutoReseed:ON(Locked:" + (lockers.empty() ? std::string("plugin") : lockers) + ")";
+                } else if (autoReseed) {
+                    reseedTag = " | AutoReseed:ON";
+                } else {
+                    reseedTag = " | SeedLock:" + (lockers.empty() ? std::string("plugin") : lockers);
+                }
+            } else {
+                if (autoReseed && suppressed) {
+                    reseedTag = u8" | \u81ea\u52a8\u6362\u79cd:\u5f00(\u9501\u5b9a:" +
+                                (lockers.empty() ? std::string("plugin") : lockers) + ")";
+                } else if (autoReseed) {
+                    reseedTag = u8" | \u81ea\u52a8\u6362\u79cd:\u5f00";
+                } else {
+                    reseedTag = u8" | \u79cd\u5b50\u9501\u5b9a:" +
+                                (lockers.empty() ? std::string("plugin") : lockers);
+                }
+            }
+        }
 
         if (en) {
-            NotifyChatFmt("[RNG] Mode:%s | Seed:%llu | Epoch:%llu | Slots:%u | Plugins:%zu | Rules:%zu",
+            NotifyChatFmt("[RNG] Mode:%s | Seed:%llu | Epoch:%llu | Slots:%u | Plugins:%zu | Rules:%zu%s",
                           EngineModeLabel(MhwRng_GetEngineMode()),
                           static_cast<unsigned long long>(MhwRng_GetMasterSeed()),
                           static_cast<unsigned long long>(MhwRng_GetEpoch()),
                           totalSlots,
                           plugins.size(),
-                          activeRules.size());
+                          activeRules.size(),
+                          reseedTag.c_str());
         } else {
-            NotifyChatFmt(u8"[RNG] 模式:%s | 总种子:%llu | 第%llu轮 | 活跃槽:%u | 插件:%zu个 | 激活规则:%zu处",
+            NotifyChatFmt(u8"[RNG] 模式:%s | 总种子:%llu | 第%llu轮 | 活跃槽:%u | 插件:%zu个 | 激活规则:%zu处%s",
                           EngineModeLabel(MhwRng_GetEngineMode()),
                           static_cast<unsigned long long>(MhwRng_GetMasterSeed()),
                           static_cast<unsigned long long>(MhwRng_GetEpoch()),
                           totalSlots,
                           plugins.size(),
-                          activeRules.size());
+                          activeRules.size(),
+                          reseedTag.c_str());
         }
 
         if (activeRules.empty()) {
@@ -264,7 +291,7 @@ bool HandleCommandLineInternal(const char* rawLine, bool requirePrefix, int exec
                     {"on enable full takeover", "$rng on", "Full deterministic takeover mode (respects SaveGuard)", u8"\u5168\u5c40\u786e\u5b9a\u6027\u63a5\u7ba1\u6a21\u5f0f\uff08\u81ea\u52a8\u4fdd\u62a4\u5b58\u6863\u79cd\u5b50\u94fe\uff09"},
                     {"off disable", "$rng off", "Disable RNG overrides (100% vanilla RNG)", u8"\u5173\u95ed\u63a5\u7ba1\uff08100% \u539f\u7248\u968f\u673a\u6570\uff09"},
                     {"observe obs", "$rng observe", "Observe-only mode (vanilla RNG + telemetry/hints)", u8"\u4ec5\u89c2\u6d4b\u6a21\u5f0f\uff08100% \u539f\u7248\u968f\u6738 + \u8ba1\u6570\u4e0e\u84b8\u6c7d\u673a\u63d0\u793a\uff09"},
-                    {"seed", "$rng seed <u64>", "Set 64-bit MasterSeed and advance epoch", u8"\u8bbe\u7f6e 64 \u4f4d\u603b\u79cd\u5b50\u5e76\u91cd\u7f6e\u8f6e\u6b21"},
+                    {"seed", "$rng seed <u64|random|auto [on|off]>", "Show/set 64-bit MasterSeed, roll random seed, or toggle per-quest auto-reseed", u8"\u67e5\u770b/\u8bbe\u7f6e 64 \u4f4d\u603b\u79cd\u5b50\u3001\u62bd\u53d6\u771f\u968f\u673a\u79cd\u5b50\uff0c\u6216\u5f00\u5173\u6bcf\u4efb\u52a1\u81ea\u52a8\u6362\u79cd"},
                     {"reset", "$rng reset", "Advance epoch & rewind all RNG streams to start", u8"\u9012\u589e\u8f6e\u6b21\u5e76\u5c06\u6240\u6709\u968f\u673a\u6d41\u56de\u6eda\u8d77\u70b9"},
                     {"save snap", "$rng save [name]", "Save in-memory RNG slot table snapshot", u8"\u4fdd\u5b58\u5185\u5b58 RNG \u69fd\u4f4d\u72b6\u6001\u5feb\u7167"},
                     {"restore loadstate", "$rng restore [name]", "Restore a previously saved RNG state snapshot", u8"\u6062\u590d\u5df2\u4fdd\u5b58\u7684 RNG \u72b6\u6001\u5feb\u7167"},
@@ -298,10 +325,10 @@ bool HandleCommandLineInternal(const char* rawLine, bool requirePrefix, int exec
         }
 
         if (en) {
-            NotifyChatFmt("[RNG Core] status | selective/on/off/observe | seed <n> | reset | save/restore/saves | clearall");
+            NotifyChatFmt("[RNG Core] status | selective/on/off/observe | seed <n|random|auto> | reset | save/restore/saves | clearall");
             NotifyChatFmt("[RNG Sys]  plugins | reload [name|ini] | load/unload <name> | lang <zh|en|...> | chat [on|off] | exec <file> | rawfix/rawseq");
         } else {
-            NotifyChatFmt(u8"[RNG \u6838\u5fc3] `$rng` \u72b6\u6001 | `selective/on/off/observe` \u6a21\u5f0f | `seed <n>` | `reset` | `save/restore/saves` | `clearall`");
+            NotifyChatFmt(u8"[RNG \u6838\u5fc3] `$rng` \u72b6\u6001 | `selective/on/off/observe` \u6a21\u5f0f | `seed <n|random|auto>` | `reset` | `save/restore/saves` | `clearall`");
             NotifyChatFmt(u8"[RNG \u7ba1\u7406] `plugins` | `reload [\u63d2\u4ef6|ini]` | `load/unload <\u63d2\u4ef6>` | `lang <zh|en|...>` | `chat [on|off]` | `exec <\u6587\u4ef6>` | `rawfix/rawseq`");
         }
 
@@ -451,20 +478,29 @@ bool HandleCommandLineInternal(const char* rawLine, bool requirePrefix, int exec
         const bool forceBootIni = (arg1 == "ini" || arg1 == "force");
         app::Config fresh = app::LoadConfig();
         const bool bootModeChangedInIni = !g_cfg || (fresh.bootMode != g_cfg->bootMode);
-        const bool seedChangedInIni     = !g_cfg || (fresh.masterSeed != g_cfg->masterSeed);
+        const bool seedChangedInIni =
+            !g_cfg ||
+            (fresh.masterSeedRandom != g_cfg->masterSeedRandom) ||
+            (!fresh.masterSeedRandom && fresh.masterSeed != g_cfg->masterSeed);
+        const bool autoReseedChangedInIni = !g_cfg || (fresh.autoReseedOnQuest != g_cfg->autoReseedOnQuest);
 
         if (g_cfg) {
-            g_cfg->consoleEnabled   = fresh.consoleEnabled;
-            g_cfg->showChatFeedback = fresh.showChatFeedback;
-            g_cfg->chatPrefix       = fresh.chatPrefix;
-            g_cfg->bootMode         = fresh.bootMode;
-            g_cfg->protectSaveSeeds = fresh.protectSaveSeeds;
-            g_cfg->language         = fresh.language;
-            g_cfg->autoExec         = fresh.autoExec;
-            g_cfg->masterSeed       = fresh.masterSeed;
+            g_cfg->consoleEnabled    = fresh.consoleEnabled;
+            g_cfg->showChatFeedback  = fresh.showChatFeedback;
+            g_cfg->chatPrefix        = fresh.chatPrefix;
+            g_cfg->bootMode          = fresh.bootMode;
+            g_cfg->protectSaveSeeds  = fresh.protectSaveSeeds;
+            g_cfg->language          = fresh.language;
+            g_cfg->autoExec          = fresh.autoExec;
+            g_cfg->masterSeed        = fresh.masterSeed;
+            g_cfg->masterSeedRandom  = fresh.masterSeedRandom;
+            g_cfg->autoReseedOnQuest = fresh.autoReseedOnQuest;
         }
         app::SetLanguage(fresh.language.c_str());
         rng::SetProtectSaveSeeds(fresh.protectSaveSeeds);
+        if (forceBootIni || autoReseedChangedInIni) {
+            MhwRng_SetAutoReseedOnQuest(fresh.autoReseedOnQuest);
+        }
         if (forceBootIni || bootModeChangedInIni) {
             MhwRng_SetEngineMode(fresh.bootMode);
         }
@@ -643,13 +679,82 @@ bool HandleCommandLineInternal(const char* rawLine, bool requirePrefix, int exec
     }
 
     if (sub == "seed") {
+        auto formatLockSuffix = [&]() -> std::string {
+            if (!plugin_host::IsAutoReseedSuppressed()) return {};
+            const std::string lockers = plugin_host::FormatAutoReseedSuppressors();
+            const std::string who = lockers.empty() ? std::string("plugin") : lockers;
+            return en ? (" (Locked:" + who + ")")
+                      : (std::string(u8" (\u9501\u5b9a:") + who + ")");
+        };
+
         if (toks.size() < 2) {
-            NotifyChatFmt(en ? "[RNG] Usage: `%s seed <number>`" : u8"[RNG] 用法: `%s seed <数字>`", pref.c_str());
+            const std::uint64_t curSeed = MhwRng_GetMasterSeed();
+            const bool autoOn = rng::IsAutoReseedOnQuestEnabled();
+            const std::string lockSuffix = formatLockSuffix();
+            NotifyChatFmt(en ? "[RNG] MasterSeed = %llu (0x%016llX) | Epoch %llu | AutoReseed:%s%s"
+                             : u8"[RNG] \u5f53\u524d\u603b\u79cd\u5b50 = %llu (0x%016llX) | \u7b2c %llu \u8f6e | \u6bcf\u4efb\u52a1\u81ea\u52a8\u6362\u79cd:%s%s",
+                          static_cast<unsigned long long>(curSeed),
+                          static_cast<unsigned long long>(curSeed),
+                          static_cast<unsigned long long>(MhwRng_GetEpoch()),
+                          autoOn ? (en ? "ON" : u8"\u5f00") : (en ? "OFF" : u8"\u5173"),
+                          lockSuffix.c_str());
+            NotifyChatFmt(en ? "[RNG] Usage: `%s seed <u64|random>` | `%s seed auto [on|off|status]`"
+                             : u8"[RNG] \u7528\u6cd5: `%s seed <\u6570\u5b57|random>` | `%s seed auto [on|off|status]`",
+                          pref.c_str(), pref.c_str());
             return true;
         }
+
+        const std::string arg1 = LowerAscii(toks[1]);
+        if (arg1 == "auto") {
+            bool isQuery = (toks.size() < 3U);
+            bool nextVal = rng::IsAutoReseedOnQuestEnabled();
+            if (toks.size() >= 3U) {
+                const std::string opt = LowerAscii(toks[2]);
+                if (opt == "status" || opt == "stat") {
+                    isQuery = true;
+                } else if (opt == "on" || opt == "1" || opt == "true" || opt == "enable") {
+                    nextVal = true;
+                } else if (opt == "off" || opt == "0" || opt == "false" || opt == "disable") {
+                    nextVal = false;
+                } else {
+                    NotifyChatFmt(en ? "[RNG] Usage: `%s seed auto [on|off|status]`"
+                                     : u8"[RNG] \u7528\u6cd5: `%s seed auto [on|off|status]`",
+                                  pref.c_str());
+                    return true;
+                }
+            }
+            if (!isQuery) {
+                MhwRng_SetAutoReseedOnQuest(nextVal);
+            }
+            const std::string lockSuffix = formatLockSuffix();
+            const bool hasWorld = plugin_host::HasService("mhw.world");
+            if (isQuery) {
+                NotifyChatFmt(en ? "[RNG] AutoReseedOnQuest: %s%s (world:%s)"
+                                 : u8"[RNG] \u6bcf\u4efb\u52a1\u81ea\u52a8\u6362\u79cd: %s%s (mhw.world:%s)",
+                              nextVal ? (en ? "ON" : u8"\u5f00\u542f") : (en ? "OFF" : u8"\u5173\u95ed"),
+                              lockSuffix.c_str(),
+                              hasWorld ? (en ? "OK" : u8"\u5df2\u52a0\u8f7d") : (en ? "MISSING" : u8"\u672a\u52a0\u8f7d"));
+            } else {
+                NotifyChatFmt(en ? "[RNG] AutoReseedOnQuest -> %s%s"
+                                 : u8"[RNG] \u6bcf\u4efb\u52a1\u81ea\u52a8\u6362\u79cd -> %s%s",
+                              nextVal ? (en ? "ON" : u8"\u5f00\u542f") : (en ? "OFF" : u8"\u5173\u95ed"),
+                              lockSuffix.c_str());
+            }
+            if (nextVal && !hasWorld) {
+                NotifyChatFmt(en ? "[RNG] Warning: `mhw.world` service is not loaded; quest auto-reseed requires `mhw_world.dll`"
+                                 : u8"[RNG] \u8b66\u544a: `mhw.world` \u670d\u52a1\u672a\u52a0\u8f7d\uff0c\u6bcf\u4efb\u52a1\u81ea\u52a8\u6362\u79cd\u9700\u8981 `mhw_world.dll`");
+            }
+            return true;
+        }
+
+        const bool isRandom = (arg1 == "random" || arg1 == "rand" || arg1 == "reroll");
         std::uint64_t newSeed = 0;
-        if (!app::ParseU64Auto(toks[1].c_str(), newSeed)) {
-            NotifyChatFmt(en ? "[RNG] Invalid seed: %s" : u8"[RNG] 种子格式无效: %s", toks[1].c_str());
+        if (isRandom) {
+            newSeed = MhwRng_GenerateRandomSeed();
+        } else if (!app::ParseU64Auto(toks[1].c_str(), newSeed)) {
+            NotifyChatFmt(en ? "[RNG] Invalid seed: %s (use u64, `random`, or `auto on|off`)"
+                             : u8"[RNG] \u79cd\u5b50\u683c\u5f0f\u65e0\u6548: %s (\u652f\u6301\u6570\u5b57\u3001`random` \u6216 `auto on|off`)",
+                          toks[1].c_str());
             return true;
         }
         const std::uint32_t curMode = MhwRng_GetEngineMode();
@@ -657,12 +762,21 @@ bool HandleCommandLineInternal(const char* rawLine, bool requirePrefix, int exec
             MhwRng_SetEngineMode(kMhwRngModeTakeover);
         }
         MhwRng_SetMasterSeed(newSeed, true);
-        NotifyChatFmt(en ? "[RNG] MasterSeed = %llu (0x%llX) | Epoch %llu | Mode:%s"
-                         : u8"[RNG] 已切换总种子 = %llu (0x%llX) | 第 %llu 轮 | 模式:%s",
-                      static_cast<unsigned long long>(newSeed),
-                      static_cast<unsigned long long>(newSeed),
-                      static_cast<unsigned long long>(MhwRng_GetEpoch()),
-                      EngineModeLabel(MhwRng_GetEngineMode()));
+        if (isRandom) {
+            NotifyChatFmt(en ? "[RNG] MasterSeed (random) = %llu (0x%016llX) | Epoch %llu | Mode:%s"
+                             : u8"[RNG] \u5df2\u62bd\u53d6\u968f\u673a\u603b\u79cd\u5b50 = %llu (0x%016llX) | \u7b2c %llu \u8f6e | \u6a21\u5f0f:%s",
+                          static_cast<unsigned long long>(newSeed),
+                          static_cast<unsigned long long>(newSeed),
+                          static_cast<unsigned long long>(MhwRng_GetEpoch()),
+                          EngineModeLabel(MhwRng_GetEngineMode()));
+        } else {
+            NotifyChatFmt(en ? "[RNG] MasterSeed = %llu (0x%llX) | Epoch %llu | Mode:%s"
+                             : u8"[RNG] 已切换总种子 = %llu (0x%llX) | 第 %llu 轮 | 模式:%s",
+                          static_cast<unsigned long long>(newSeed),
+                          static_cast<unsigned long long>(newSeed),
+                          static_cast<unsigned long long>(MhwRng_GetEpoch()),
+                          EngineModeLabel(MhwRng_GetEngineMode()));
+        }
         return true;
     }
 

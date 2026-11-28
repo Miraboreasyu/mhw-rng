@@ -1594,8 +1594,8 @@ DWORD WINAPI InitWorker(LPVOID) {
     if (chatOk) {
         app::Log("init: microkernel ready! Type '%s' in game chat.", g_cfg.chatPrefix.c_str());
         const auto plugins = plugin_host::ListLoadedPlugins();
-        QueueStartupNoticeFmt(en ? "[RNG] mhw_rng v3.5 ready (%zu plugins | Mode:%s | Type %s help)"
-                                 : u8"[RNG] mhw_rng v3.5 已就绪（已载入 %zu 个插件 | 模式:%s | 输入 %s help）",
+        QueueStartupNoticeFmt(en ? "[RNG] mhw_rng v3.6 ready (%zu plugins | Mode:%s | Type %s help)"
+                                 : u8"[RNG] mhw_rng v3.6 已就绪（已载入 %zu 个插件 | 模式:%s | 输入 %s help）",
                               plugins.size(),
                               cmd_router::EngineModeLabel(MhwRng_GetEngineMode()),
                               g_cfg.chatPrefix.c_str());

@@ -57,6 +57,7 @@ bool                        g_hasBaseline = false;
 bool                        g_logEvents   = false;
 std::uint64_t               g_sessionGen  = 0ULL;
 std::uint64_t               g_tickCount   = 0ULL;
+std::uintptr_t              g_lastQuestPlayerPtr = 0ULL;
 MhwWorldState               g_state{};
 
 PopupEntry                  g_popupQueue[kPopupQueueCap]{};
@@ -271,8 +272,9 @@ void __fastcall OnMainThreadTick(std::uint64_t, void*) {
             if (curr.inScene || curr.inQuest) {
                 ++g_sessionGen;
             }
-            curr.sessionGen = g_sessionGen;
-            g_state         = curr;
+            g_lastQuestPlayerPtr = curr.inQuest ? curr.localPlayerPtr : 0ULL;
+            curr.sessionGen      = g_sessionGen;
+            g_state              = curr;
         } else {
             const MhwWorldState prev = g_state;
             std::uint32_t trans = 0U;
@@ -280,11 +282,15 @@ void __fastcall OnMainThreadTick(std::uint64_t, void*) {
             if (curr.inScene && !prev.inScene) trans |= kMhwWorldTransSceneEnter;
             if (!curr.inScene && prev.inScene) trans |= kMhwWorldTransTitleReturn;
 
+            const bool playerReplacedInQuest =
+                curr.localPlayerPtr != 0ULL &&
+                ((prev.localPlayerPtr != 0ULL && curr.localPlayerPtr != prev.localPlayerPtr) ||
+                 (g_lastQuestPlayerPtr != 0ULL && curr.localPlayerPtr != g_lastQuestPlayerPtr));
+
             const bool questRestarted =
                 curr.inQuest && prev.inQuest &&
                 ((curr.questId != prev.questId && curr.questId != 0U) ||
-                 (curr.localPlayerPtr != 0ULL && prev.localPlayerPtr != 0ULL &&
-                  curr.localPlayerPtr != prev.localPlayerPtr) ||
+                 playerReplacedInQuest ||
                  (curr.questElapsedTicks >= 0 && prev.questElapsedTicks > curr.questElapsedTicks + 60));
 
             if ((curr.inQuest && !prev.inQuest) || questRestarted) {
@@ -292,6 +298,11 @@ void __fastcall OnMainThreadTick(std::uint64_t, void*) {
             }
             if (!curr.inQuest && prev.inQuest) {
                 trans |= kMhwWorldTransQuestLeave;
+            }
+            if (!curr.inQuest) {
+                g_lastQuestPlayerPtr = 0ULL;
+            } else if (curr.localPlayerPtr != 0ULL) {
+                g_lastQuestPlayerPtr = curr.localPlayerPtr;
             }
             if (curr.hasArea && prev.hasArea && curr.stageId != prev.stageId) {
                 trans |= kMhwWorldTransStageChanged;

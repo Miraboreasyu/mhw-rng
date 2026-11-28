@@ -69,4 +69,9 @@ std::vector<SubcommandHelpEntry> ListPluginSubcommands();
 
 const MhwRngHostApi* GetHostApiTable() noexcept;
 
+bool        SetAutoReseedSuppressed(MhwRngPluginId ownerId, bool suppressed) noexcept;
+bool        IsAutoReseedSuppressed() noexcept;
+std::string FormatAutoReseedSuppressors();
+bool        HasService(const char* serviceName);
+
 } // namespace plugin_host

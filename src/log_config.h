@@ -22,9 +22,11 @@ struct Config {
     bool                           takeoverOnBoot   = true;
     std::uint32_t                  bootMode         = kMhwRngModeSelective;
     bool                           protectSaveSeeds = true;
-    bool                           autoLoadPlugins  = true;
-    std::uint64_t                  masterSeed       = 12345ULL;
-    bool                           consoleEnabled   = true;
+    bool                           autoLoadPlugins   = true;
+    std::uint64_t                  masterSeed        = 12345ULL;
+    bool                           masterSeedRandom  = false;
+    bool                           autoReseedOnQuest = false;
+    bool                           consoleEnabled    = true;
     bool                           showChatFeedback = false;
     bool                           checkEnabled     = true;
     bool                           selfCheckEnabled = false;

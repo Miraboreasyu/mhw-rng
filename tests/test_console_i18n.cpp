@@ -337,6 +337,13 @@ bool RunSuite_I18nEnSweep(TestEnv& env) {
         const std::vector<std::string> enCmds = {
             "$rng lang en",
             "$rng status",
+            "$rng seed",
+            "$rng seed random",
+            "$rng seed auto status",
+            "$rng seed auto on",
+            "$rng status",
+            "$rng seed auto off",
+            "$rng help seed",
             "$rng plugins",
             "$rng help",
             "$rng help steam",
@@ -869,6 +876,455 @@ bool RunSuite_ConsoleTab(TestEnv& env) {
         std::printf("[OK] Terminal core (UTF-8/IME readline, history, Ctrl+R, dynamic plugin Tab completion, chat echo toggle) verified!\n");
     }
 
+    return true;
+}
+
+bool RunSuite_SdkV36Seed(TestEnv& env) {
+    const auto  base = env.base;
+    auto&       cfg  = env.cfg;
+    const MhwRngHostApi* host = MhwRng_GetHostApi();
+    if (!host || host->structSize < sizeof(MhwRngHostApi)) {
+        std::printf("FAIL [v36-abi]: host structSize too small (%u < %zu)\n",
+                    host ? host->structSize : 0U, sizeof(MhwRngHostApi));
+        return false;
+    }
+
+    // 1. Entropy generator: 64 consecutive draws non-zero and strictly distinct
+    {
+        std::vector<std::uint64_t> seen;
+        seen.reserve(64U);
+        for (int i = 0; i < 64; ++i) {
+            const std::uint64_t s = (i & 1) ? MhwRng_HostGenerateRandomSeed(host) : MhwRng_GenerateRandomSeed();
+            if (s == 0ULL) {
+                std::printf("FAIL [v36-entropy-zero]: draw %d returned 0\n", i);
+                return false;
+            }
+            if (std::find(seen.begin(), seen.end(), s) != seen.end()) {
+                std::printf("FAIL [v36-entropy-dup]: duplicate draw 0x%016llX at %d\n",
+                            static_cast<unsigned long long>(s), i);
+                return false;
+            }
+            seen.push_back(s);
+        }
+    }
+
+    // 2. INI `MasterSeed = random` & `AutoReseedOnQuest = true` + reload delta semantics
+    {
+        const std::string testIniPath = app::IniPath();
+        bool hadOrigIni = false;
+        std::string origIniContent;
+        {
+            FILE* fOld = nullptr;
+            if (fopen_s(&fOld, testIniPath.c_str(), "rb") == 0 && fOld) {
+                hadOrigIni = true;
+                char buf[4096]{};
+                std::size_t n = 0U;
+                while ((n = std::fread(buf, 1, sizeof(buf), fOld)) > 0U) origIniContent.append(buf, n);
+                std::fclose(fOld);
+            }
+        }
+        auto writeFile = [](const std::string& p, const std::string& body) -> bool {
+            FILE* f = nullptr;
+            if (fopen_s(&f, p.c_str(), "wb") != 0 || !f) return false;
+            std::fwrite(body.data(), 1, body.size(), f);
+            std::fclose(f);
+            return true;
+        };
+        auto restoreIni = [&]() {
+            if (hadOrigIni) {
+                writeFile(testIniPath, origIniContent);
+            } else {
+                ::DeleteFileA(testIniPath.c_str());
+            }
+        };
+
+        if (!writeFile(testIniPath,
+                       "[General]\r\n"
+                       "Enabled=1\r\n"
+                       "BootMode=Selective\r\n"
+                       "MasterSeed=random\r\n"
+                       "AutoReseedOnQuest=true\r\n"
+                       "Language=en\r\n")) {
+            std::printf("FAIL [v36-ini]: failed writing temp INI\n");
+            return false;
+        }
+        cfg = app::LoadConfig();
+        if (!cfg.masterSeedRandom || cfg.masterSeed == 0ULL || !cfg.autoReseedOnQuest) {
+            restoreIni();
+            std::printf("FAIL [v36-ini-parse]: random=%d seed=%llu auto=%d\n",
+                        cfg.masterSeedRandom ? 1 : 0,
+                        static_cast<unsigned long long>(cfg.masterSeed),
+                        cfg.autoReseedOnQuest ? 1 : 0);
+            return false;
+        }
+        cmd_router::Init(&cfg, &CaptureChatSink);
+        MhwRng_SetMasterSeed(cfg.masterSeed, true);
+        MhwRng_SetAutoReseedOnQuest(cfg.autoReseedOnQuest);
+        const std::uint64_t liveRuntimeSeed = 0x1122334455667788ULL;
+        MhwRng_SetMasterSeed(liveRuntimeSeed, false);
+
+        // Plain `$rng reload` while INI stays `MasterSeed=random` must preserve runtime seed
+        cmd_router::HandleCommandLine("$rng reload", true);
+        if (host->GetMasterSeed() != liveRuntimeSeed || !MhwRng_HostIsAutoReseedOnQuestEnabled(host)) {
+            restoreIni();
+            std::printf("FAIL [v36-reload-keep]: seed=0x%llX auto=%d\n",
+                        static_cast<unsigned long long>(host->GetMasterSeed()),
+                        MhwRng_HostIsAutoReseedOnQuestEnabled(host) ? 1 : 0);
+            return false;
+        }
+
+        // `$rng reload ini` must force a fresh random roll
+        cmd_router::HandleCommandLine("$rng reload ini", true);
+        if (host->GetMasterSeed() == liveRuntimeSeed || host->GetMasterSeed() == 0ULL) {
+            restoreIni();
+            std::printf("FAIL [v36-reload-ini-reroll]: seed=0x%llX\n",
+                        static_cast<unsigned long long>(host->GetMasterSeed()));
+            return false;
+        }
+
+        // Switching INI from `random` -> fixed `987654` & `AutoReseedOnQuest=false` applies on plain `$rng reload`
+        writeFile(testIniPath,
+                  "[General]\r\n"
+                  "Enabled=1\r\n"
+                  "BootMode=Takeover\r\n"
+                  "MasterSeed=987654\r\n"
+                  "AutoReseedOnQuest=false\r\n"
+                  "Language=zh\r\n");
+        cmd_router::HandleCommandLine("$rng reload", true);
+        if (host->GetMasterSeed() != 987654ULL || MhwRng_HostIsAutoReseedOnQuestEnabled(host)) {
+            restoreIni();
+            std::printf("FAIL [v36-reload-fixed]: seed=%llu auto=%d\n",
+                        static_cast<unsigned long long>(host->GetMasterSeed()),
+                        MhwRng_HostIsAutoReseedOnQuestEnabled(host) ? 1 : 0);
+            return false;
+        }
+
+        // Live `$rng seed auto on` MUST survive plain `$rng reload` (unchanged INI `AutoReseedOnQuest=false`),
+        // and MUST reset to `false` on `$rng reload ini`!
+        cmd_router::HandleCommandLine("$rng seed auto on", true);
+        cmd_router::HandleCommandLine("$rng reload", true);
+        if (!MhwRng_HostIsAutoReseedOnQuestEnabled(host)) {
+            restoreIni();
+            std::printf("FAIL [v36-reload-preserve-auto]: plain `$rng reload` clobbered live `$rng seed auto on`\n");
+            return false;
+        }
+        cmd_router::HandleCommandLine("$rng reload ini", true);
+        if (MhwRng_HostIsAutoReseedOnQuestEnabled(host)) {
+            restoreIni();
+            std::printf("FAIL [v36-reload-ini-auto]: `$rng reload ini` did not reset AutoReseedOnQuest to INI false\n");
+            return false;
+        }
+        restoreIni();
+    }
+
+    // 3. CLI `$rng seed random|rand|reroll`, `$rng seed auto [on|off|status]`, and Tab completion
+    {
+        cmd_router::Init(&cfg, &CaptureChatSink);
+        MhwRng_SetLanguage("en");
+        host->SetEngineMode(kMhwRngModeOff);
+        const std::uint64_t beforeSeed = host->GetMasterSeed();
+        const std::uint64_t beforeEp   = host->GetEpoch();
+        cmd_router::HandleCommandLine("$rng seed random", true);
+        const std::uint64_t s1 = host->GetMasterSeed();
+        if (host->GetEngineMode() != kMhwRngModeTakeover || s1 == 0ULL || s1 == beforeSeed ||
+            host->GetEpoch() <= beforeEp) {
+            std::printf("FAIL [v36-cli-random]: mode=%u s1=%llu ep=%llu\n",
+                        host->GetEngineMode(),
+                        static_cast<unsigned long long>(s1),
+                        static_cast<unsigned long long>(host->GetEpoch()));
+            return false;
+        }
+        host->SetEngineMode(kMhwRngModeObserveOnly);
+        cmd_router::HandleCommandLine("$rng seed reroll", true);
+        const std::uint64_t s2 = host->GetMasterSeed();
+        if (host->GetEngineMode() != kMhwRngModeTakeover || s2 == 0ULL || s2 == s1) {
+            std::printf("FAIL [v36-cli-reroll]: mode=%u s2=%llu\n",
+                        host->GetEngineMode(), static_cast<unsigned long long>(s2));
+            return false;
+        }
+
+        cmd_router::HandleCommandLine("$rng seed auto on", true);
+        if (!MhwRng_HostIsAutoReseedOnQuestEnabled(host)) {
+            std::printf("FAIL [v36-cli-auto-on]\n");
+            return false;
+        }
+        cmd_router::HandleCommandLine("$rng seed auto off", true);
+        if (MhwRng_HostIsAutoReseedOnQuestEnabled(host)) {
+            std::printf("FAIL [v36-cli-auto-off]\n");
+            return false;
+        }
+
+        // Tab completion for `seed ` and `seed auto `
+        console::Init(&cfg);
+        console::Reset();
+        console::SetOpen(true);
+        console::InsertUtf8("seed r");
+        console::OnKeyDown(VK_TAB, false, false, false);
+        console::ConsoleSnapshot tsnap{};
+        console::CaptureSnapshot(0U, tsnap);
+        if (tsnap.inputLine != "seed random ") {
+            std::printf("FAIL [v36-tab-random]: got '%s'\n", tsnap.inputLine.c_str());
+            return false;
+        }
+        console::OnKeyDown('U', true, false, false);
+        console::InsertUtf8("seed auto st");
+        console::OnKeyDown(VK_TAB, false, false, false);
+        console::CaptureSnapshot(0U, tsnap);
+        if (tsnap.inputLine != "seed auto status ") {
+            std::printf("FAIL [v36-tab-auto-status]: got '%s'\n", tsnap.inputLine.c_str());
+            return false;
+        }
+        console::SetOpen(false);
+    }
+
+    // 4. Quest-enter auto-reseed gating (Disabled / Off / Observe / Selective / Takeover / quest_leave / Ordering)
+    {
+        MhwRng_HostSetAutoReseedOnQuest(host, false);
+        host->SetEngineMode(kMhwRngModeTakeover);
+        MhwRng_SetMasterSeed(0xAAAABBBBULL, true);
+        MhwRng_HostEmitEvent(host, 0U, kMhwWorldEvQuestEnter, nullptr, 0U);
+        if (host->GetMasterSeed() != 0xAAAABBBBULL) {
+            std::printf("FAIL [v36-auto-disabled]: reseeded while disabled\n");
+            return false;
+        }
+
+        MhwRng_HostSetAutoReseedOnQuest(host, true);
+
+        // Off & ObserveOnly MUST NOT reseed and MUST NOT change mode
+        for (std::uint32_t m : { static_cast<std::uint32_t>(kMhwRngModeOff),
+                                 static_cast<std::uint32_t>(kMhwRngModeObserveOnly) }) {
+            host->SetEngineMode(m);
+            MhwRng_SetMasterSeed(0x11112222ULL, false);
+            MhwRng_HostEmitEvent(host, 0U, kMhwWorldEvQuestEnter, nullptr, 0U);
+            if (host->GetMasterSeed() != 0x11112222ULL || host->GetEngineMode() != m) {
+                std::printf("FAIL [v36-auto-mode-guard]: mode=%u seed=0x%llX\n",
+                            host->GetEngineMode(), static_cast<unsigned long long>(host->GetMasterSeed()));
+                return false;
+            }
+        }
+
+        // Selective & Takeover MUST reseed + advance epoch WITHOUT changing mode; quest_leave MUST NOT reseed
+        for (std::uint32_t m : { static_cast<std::uint32_t>(kMhwRngModeSelective),
+                                 static_cast<std::uint32_t>(kMhwRngModeTakeover) }) {
+            host->SetEngineMode(m);
+            const std::uint64_t seedBefore = 0x33334444ULL + m;
+            MhwRng_SetMasterSeed(seedBefore, true);
+            const std::uint64_t epBefore = host->GetEpoch();
+
+            // Subscribe an external listener and verify it sees the ALREADY-ROLLED seed
+            struct SubObs {
+                const MhwRngHostApi* host = nullptr;
+                std::uint64_t        observedSeed = 0ULL;
+                int                  calls = 0;
+            } obs{ host, 0ULL, 0 };
+            const MhwRngHookHandle hSub = MhwRng_HostSubscribeEvent(
+                host, 0x7028U, kMhwWorldEvQuestEnter,
+                +[](const MhwRngCustomEvent*, void* ud) {
+                    auto* o = static_cast<SubObs*>(ud);
+                    ++o->calls;
+                    o->observedSeed = o->host->GetMasterSeed();
+                },
+                &obs);
+
+            MhwRng_HostEmitEvent(host, 0U, kMhwWorldEvQuestEnter, nullptr, 0U);
+            MhwRng_HostUnsubscribeEvent(host, 0x7028U, hSub);
+
+            const std::uint64_t seedAfter = host->GetMasterSeed();
+            if (seedAfter == seedBefore || seedAfter == 0ULL ||
+                host->GetEpoch() <= epBefore || host->GetEngineMode() != m ||
+                obs.calls != 1 || obs.observedSeed != seedAfter) {
+                std::printf("FAIL [v36-auto-reseed-mode-%u]: before=0x%llX after=0x%llX obs=0x%llX calls=%d\n",
+                            m,
+                            static_cast<unsigned long long>(seedBefore),
+                            static_cast<unsigned long long>(seedAfter),
+                            static_cast<unsigned long long>(obs.observedSeed),
+                            obs.calls);
+                return false;
+            }
+
+            // `quest_leave` MUST preserve the hunt's seed in Hub
+            MhwRng_HostEmitEvent(host, 0U, kMhwWorldEvQuestLeave, nullptr, 0U);
+            if (host->GetMasterSeed() != seedAfter) {
+                std::printf("FAIL [v36-leave-preserve]: seed changed on quest_leave\n");
+                return false;
+            }
+        }
+    }
+
+    // 5. Plugin suppression (multi-holder idempotency, status lock tag & auto-cleanup on plugin unload)
+    {
+        MhwRng_HostSetAutoReseedOnQuest(host, true);
+        host->SetEngineMode(kMhwRngModeTakeover);
+        MhwRng_SetMasterSeed(0x55556666ULL, true);
+
+        // Two synthetic holders: idempotent suppress + partial release keeps lock active
+        MhwRng_HostSetAutoReseedSuppressed(host, 0x7011U, true);
+        MhwRng_HostSetAutoReseedSuppressed(host, 0x7011U, true);
+        MhwRng_HostSetAutoReseedSuppressed(host, 0x7012U, true);
+        if (!MhwRng_HostIsAutoReseedSuppressed(host)) {
+            std::printf("FAIL [v36-suppress-on]\n");
+            return false;
+        }
+        MhwRng_HostEmitEvent(host, 0U, kMhwWorldEvQuestEnter, nullptr, 0U);
+        if (host->GetMasterSeed() != 0x55556666ULL) {
+            std::printf("FAIL [v36-suppress-block]: reseeded while suppressed\n");
+            return false;
+        }
+        MhwRng_HostSetAutoReseedSuppressed(host, 0x7011U, false);
+        if (!MhwRng_HostIsAutoReseedSuppressed(host)) {
+            std::printf("FAIL [v36-suppress-partial]: unlocked while second holder active\n");
+            return false;
+        }
+        MhwRng_HostSetAutoReseedSuppressed(host, 0x7012U, false);
+        if (MhwRng_HostIsAutoReseedSuppressed(host)) {
+            std::printf("FAIL [v36-suppress-release]: still suppressed after all released\n");
+            return false;
+        }
+
+        // Auto-cleanup on real plugin unload (`steam`)
+        MhwRngPluginId steamId = 0U;
+        for (const auto& p : plugin_host::ListLoadedPlugins()) {
+            if (p.shortName == "steam") {
+                steamId = p.id;
+                break;
+            }
+        }
+        if (steamId == 0U) {
+            std::printf("FAIL [v36-unload-find]: steam plugin not loaded\n");
+            return false;
+        }
+        MhwRng_HostSetAutoReseedSuppressed(host, steamId, true);
+        g_capturedChatLines.clear();
+        MhwRng_SetLanguage("en");
+        cmd_router::HandleCommandLine("$rng status", true);
+        bool sawLockStatus = false;
+        for (const auto& l : g_capturedChatLines) {
+            if (l.find("AutoReseed:ON(Locked:steam)") != std::string::npos) sawLockStatus = true;
+        }
+        if (!sawLockStatus) {
+            MhwRng_HostSetAutoReseedSuppressed(host, steamId, false);
+            std::printf("FAIL [v36-status-lock]: missing AutoReseed:ON(Locked:steam) in status\n");
+            return false;
+        }
+
+        MhwRng_SetMasterSeed(0x77778888ULL, true);
+        MhwRng_HostEmitEvent(host, 0U, kMhwWorldEvQuestEnter, nullptr, 0U);
+        if (host->GetMasterSeed() != 0x77778888ULL) {
+            MhwRng_HostSetAutoReseedSuppressed(host, steamId, false);
+            std::printf("FAIL [v36-unload-pre]: reseeded while steam held lock\n");
+            return false;
+        }
+
+        std::string unloadMsg;
+        if (!plugin_host::UnloadSingle("steam", unloadMsg)) {
+            std::printf("FAIL [v36-unload-steam]: %s\n", unloadMsg.c_str());
+            return false;
+        }
+        if (MhwRng_HostIsAutoReseedSuppressed(host)) {
+            std::printf("FAIL [v36-unload-cleanup]: lock leaked after unloading steam\n");
+            (void)plugin_host::LoadOrReloadSingle("steam", unloadMsg);
+            return false;
+        }
+        MhwRng_HostEmitEvent(host, 0U, kMhwWorldEvQuestEnter, nullptr, 0U);
+        if (host->GetMasterSeed() == 0x77778888ULL) {
+            std::printf("FAIL [v36-unload-resume]: auto-reseed did not resume after steam unload\n");
+            (void)plugin_host::LoadOrReloadSingle("steam", unloadMsg);
+            return false;
+        }
+        if (!plugin_host::LoadOrReloadSingle("steam", unloadMsg)) {
+            std::printf("FAIL [v36-reload-steam]: %s\n", unloadMsg.c_str());
+            return false;
+        }
+    }
+
+    // 6. Real `mhw_world.dll` P1 -> 0 -> P2 in-quest QuickRestart detection triggers auto-reseed
+    {
+        void* const savedPlayerRoot = *reinterpret_cast<void* const*>(base + mhw1523::kRvaSPlayerRoot);
+        void* const savedPlayer     = *reinterpret_cast<void* const*>(base + mhw1523::kRvaSPlayer);
+        void* const savedQuest      = *reinterpret_cast<void* const*>(base + mhw1523::kRvaSQuest);
+        void* const savedArea       = *reinterpret_cast<void* const*>(base + mhw1523::kRvaSMhArea);
+        void* const savedTime       = *reinterpret_cast<void* const*>(base + mhw1523::kRvaSTime);
+
+        std::vector<std::uint8_t> synPlayerRoot(0x100, 0U);
+        std::vector<std::uint8_t> synWorldPlayer(0x100, 0U);
+        std::vector<std::uint8_t> synUnit1(0x200, 0U);
+        std::vector<std::uint8_t> synUnit2(0x200, 0U);
+        std::vector<std::uint8_t> synQuest(0x2B000, 0U);
+        std::vector<std::uint8_t> synArea(0xE000, 0U);
+        std::vector<std::uint8_t> synTime(0x100, 0U);
+
+        *reinterpret_cast<void**>(base + mhw1523::kRvaSPlayerRoot) = synPlayerRoot.data();
+        *reinterpret_cast<void**>(base + mhw1523::kRvaSPlayer)     = synWorldPlayer.data();
+        *reinterpret_cast<void**>(base + mhw1523::kRvaSQuest)      = synQuest.data();
+        *reinterpret_cast<void**>(base + mhw1523::kRvaSMhArea)     = synArea.data();
+        *reinterpret_cast<void**>(base + mhw1523::kRvaSTime)       = synTime.data();
+
+        auto restoreWorld = [&]() {
+            *reinterpret_cast<void**>(base + mhw1523::kRvaSPlayerRoot) = savedPlayerRoot;
+            *reinterpret_cast<void**>(base + mhw1523::kRvaSPlayer)     = savedPlayer;
+            *reinterpret_cast<void**>(base + mhw1523::kRvaSQuest)      = savedQuest;
+            *reinterpret_cast<void**>(base + mhw1523::kRvaSMhArea)     = savedArea;
+            *reinterpret_cast<void**>(base + mhw1523::kRvaSTime)       = savedTime;
+            MhwRng_HostSetAutoReseedOnQuest(host, false);
+        };
+
+        // Baseline: Hub
+        MhwRng_HostSetAutoReseedOnQuest(host, false);
+        *reinterpret_cast<void**>(synPlayerRoot.data() + mhw1523::kOffPlayerRootEntity)  = synUnit1.data();
+        *reinterpret_cast<void**>(synWorldPlayer.data() + mhw1523::kOffSPlayerLocalUnit) = synUnit1.data();
+        *reinterpret_cast<std::uint32_t*>(synQuest.data() + mhw1523::kOffQuestState)    = 1U;
+        *reinterpret_cast<std::uint32_t*>(synQuest.data() + mhw1523::kOffQuestCategory) = 0U;
+        MhwRng_PumpMainThreadTicks();
+
+        // Enable auto-reseed & enter Quest with synUnit1
+        MhwRng_HostSetAutoReseedOnQuest(host, true);
+        host->SetEngineMode(kMhwRngModeTakeover);
+        MhwRng_SetMasterSeed(0x10000001ULL, true);
+        *reinterpret_cast<std::uint32_t*>(synQuest.data() + mhw1523::kOffQuestState)    = 2U;
+        *reinterpret_cast<std::uint32_t*>(synQuest.data() + mhw1523::kOffQuestCategory) = 2U;
+        *reinterpret_cast<std::uint32_t*>(synQuest.data() + mhw1523::kOffQuestId)       = 66845U;
+        MhwRng_PumpMainThreadTicks();
+        const std::uint64_t seedQuest1 = host->GetMasterSeed();
+        if (seedQuest1 == 0x10000001ULL) {
+            restoreWorld();
+            std::printf("FAIL [v36-world-enter]: did not reseed on Hub->Quest\n");
+            return false;
+        }
+
+        // Simulate QuickRestart where `inQuest` stays 1 while `localPlayerPtr` goes P1 -> 0 -> P2
+        *reinterpret_cast<void**>(synPlayerRoot.data() + mhw1523::kOffPlayerRootEntity)  = nullptr;
+        *reinterpret_cast<void**>(synWorldPlayer.data() + mhw1523::kOffSPlayerLocalUnit) = nullptr;
+        MhwRng_PumpMainThreadTicks();
+        if (host->GetMasterSeed() != seedQuest1) {
+            restoreWorld();
+            std::printf("FAIL [v36-world-null-frame]: unexpected reseed on null player tick\n");
+            return false;
+        }
+        *reinterpret_cast<void**>(synPlayerRoot.data() + mhw1523::kOffPlayerRootEntity)  = synUnit2.data();
+        *reinterpret_cast<void**>(synWorldPlayer.data() + mhw1523::kOffSPlayerLocalUnit) = synUnit2.data();
+        MhwRng_PumpMainThreadTicks();
+        const std::uint64_t seedQuest2 = host->GetMasterSeed();
+        if (seedQuest2 == seedQuest1) {
+            restoreWorld();
+            std::printf("FAIL [v36-world-p1-0-p2]: did not reseed on P1->0->P2 in-quest reload\n");
+            return false;
+        }
+
+        // Return to Hub -> seedQuest2 MUST be preserved!
+        *reinterpret_cast<std::uint32_t*>(synQuest.data() + mhw1523::kOffQuestState)    = 1U;
+        *reinterpret_cast<std::uint32_t*>(synQuest.data() + mhw1523::kOffQuestCategory) = 0U;
+        MhwRng_PumpMainThreadTicks();
+        if (host->GetMasterSeed() != seedQuest2) {
+            restoreWorld();
+            std::printf("FAIL [v36-world-hub-preserve]: quest_leave clobbered hunt seed\n");
+            return false;
+        }
+        restoreWorld();
+    }
+
+    MhwRng_SetAutoReseedOnQuest(false);
+    MhwRng_SetLanguage("zh");
+    std::printf("[OK] Test 28: SDK v3.6 entropy seed, INI random/reload, CLI, Tab, quest auto-reseed & unload-safe plugin locks verified!\n");
     return true;
 }
 

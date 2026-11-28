@@ -33,6 +33,10 @@ std::uintptr_t ExeEnd() noexcept;
 void          SetProtectSaveSeeds(bool enabled) noexcept;
 bool          IsProtectSaveSeedsEnabled() noexcept;
 
+std::uint64_t GenerateEntropySeed64() noexcept;
+bool          SetAutoReseedOnQuest(bool enabled) noexcept;
+bool          IsAutoReseedOnQuestEnabled() noexcept;
+
 std::uint32_t NormalizeUserSiteAddress(std::uint64_t rawAddr, bool* outWasCallInsn = nullptr) noexcept;
 
 // Composite `(rva, condId)` & Push Condition Operations

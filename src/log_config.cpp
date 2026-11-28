@@ -422,8 +422,19 @@ Config LoadConfig() {
             } else if (klow == "autoexec") {
                 cfg.autoExec = val;
             } else if (klow == "masterseed") {
-                std::uint64_t s = 0;
-                if (ParseU64Auto(val.c_str(), s)) cfg.masterSeed = s;
+                const std::string vlow = ToLowerAscii(val);
+                if (vlow == "random" || vlow == "rand" || vlow == "auto") {
+                    cfg.masterSeedRandom = true;
+                    cfg.masterSeed       = MhwRng_GenerateRandomSeed();
+                } else {
+                    std::uint64_t s = 0;
+                    if (ParseU64Auto(val.c_str(), s)) {
+                        cfg.masterSeedRandom = false;
+                        cfg.masterSeed       = s;
+                    }
+                }
+            } else if (klow == "autoreseedonquest" || klow == "autoreseed") {
+                cfg.autoReseedOnQuest = ParseBool(val, cfg.autoReseedOnQuest);
             }
         } else if (section == "hotkeys") {
             if (klow == "keytoggleconsole")       cfg.vkToggleConsole  = ParseVk(val, VK_OEM_3);
@@ -459,7 +470,7 @@ Config LoadConfig() {
     if (!hasBootMode && hasLegacyTakeover) {
         cfg.bootMode = cfg.takeoverOnBoot ? kMhwRngModeSelective : kMhwRngModeOff;
     }
-    Log("config: loaded %s (enabled=%d, bootMode=%u, protectSaveSeeds=%d, autoLoadPlugins=%d, lang=%s, autoExec='%s', masterSeed=0x%llX, rawRules=%zu)",
+    Log("config: loaded %s (enabled=%d, bootMode=%u, protectSaveSeeds=%d, autoLoadPlugins=%d, lang=%s, autoExec='%s', masterSeed=0x%llX(random=%d), autoReseedOnQuest=%d, rawRules=%zu)",
         path.c_str(),
         cfg.enabled ? 1 : 0,
         static_cast<unsigned>(cfg.bootMode),
@@ -468,6 +479,8 @@ Config LoadConfig() {
         cfg.language.c_str(),
         cfg.autoExec.c_str(),
         static_cast<unsigned long long>(cfg.masterSeed),
+        cfg.masterSeedRandom ? 1 : 0,
+        cfg.autoReseedOnQuest ? 1 : 0,
         cfg.rawSlotRules.size());
     return cfg;
 }

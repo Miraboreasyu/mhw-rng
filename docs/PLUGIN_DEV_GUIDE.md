@@ -1,8 +1,8 @@
-# MIRA Standalone Plugin Developer Guide (SDK v3.5)
+# MIRA Standalone Plugin Developer Guide (SDK v3.6)
 
 This guide enables any developer or AI harness to build **new standalone MIRA (`mhw_rng`) plugins** cleanly **outside** the core `mhw_rng` repository, without touching `mhw_rng`'s `build.bat`, `.gitmodules`, or `tests/`.
 
-> **Target Platform**: *Monster Hunter: World – Iceborne* Steam `15.23` (`Build 15539686`, `ImageBase = 0x140000000`) + `mhw_rng.dll` SDK v3.5 (`kMhwRngApiVersion == 3`).
+> **Target Platform**: *Monster Hunter: World – Iceborne* Steam `15.23` (`Build 15539686`, `ImageBase = 0x140000000`) + `mhw_rng.dll` SDK v3.6 (`kMhwRngApiVersion == 3`, append-only extensions).
 > **Full C ABI Reference**: [`include/mhw_rng_api.h`](../include/mhw_rng_api.h) | **Companion Headers**: [`mhw_rng_math.h`](../include/mhw_rng_math.h), [`mhw_1523_world.h`](../include/mhw_1523_world.h), [`mhw_world_api.h`](../include/mhw_world_api.h), [`mhw_catalog_api.h`](../include/mhw_catalog_api.h) | **Microkernel Design**: [`docs/ARCHITECTURE.md`](ARCHITECTURE.md).
 
 ---
@@ -50,7 +50,7 @@ When `--deploy` is passed, copy the output DLL(s) into `<MHW_DIR>\nativePC\plugi
 
 ---
 
-## 2. SDK v3.5 Lifecycle, World Context & Event/Service APIs
+## 2. SDK v3.6 Lifecycle, World Context & Event/Service APIs
 
 Every plugin DLL exports up to 3 C functions (`MHW_RNG_PLUGIN_EXPORT`):
 
@@ -79,6 +79,13 @@ Every plugin DLL exports up to 3 C functions (`MHW_RNG_PLUGIN_EXPORT`):
 - **Always use `MhwRngServiceGuard<MhwWorldApi>`** (or `MhwWorld_TryGetState`, `MhwWorld_TryDisplayPopup`, `MhwWorld_TryFormatSummary` helpers in `mhw_world_api.h`) instead of caching raw service pointers. Guards acquire an atomic reference-counted lease that keeps the provider DLL mapped until the guard exits scope and cleanly return `false` if `mhw_world.dll` is unloaded.
 - **Never hold `g_stateMx`** when acquiring a service lease or calling `MhwRng_HostEmitEvent`.
 - **Companion Math & 15.23 Headers**: Use `mhw_rng_math.h` (`FractionToOpenSafeU32`, `PercentToOpenSafeU32`, `RandRangeToSafeU32`, `TryReadPodSEH`, `DeriveMhwXorshift128`) and `mhw_1523_world.h` (`kRvaSPlayer`, `kRvaSQuest`, `kOffEnemyMonsterId`, `TryGetLocalPlayerSEH`) instead of duplicating bit math and singleton offsets.
+
+### SDK v3.6 Random Seed, Quest Auto-Reseed & Deterministic Replay Suppression
+`MhwRngHostApi` appends 5 ABI-safe v3.6 functions (`kMhwRngApiVersion` remains `3`). Always invoke them via the `structSize`-guarded inline wrappers in `include/mhw_rng_api.h` so your plugin degrades cleanly on older v3.5 kernels:
+- `MhwRng_HostGenerateRandomSeed(host)` (`host->GenerateRandomSeed()`): generates a non-zero, non-repeating 64-bit entropy seed via lazy OS CSPRNG + hardware/clock mixing + SplitMix64 (returns `0` on pre-v3.6 kernels).
+- `MhwRng_HostSetAutoReseedOnQuest(host, enabled)` / `MhwRng_HostIsAutoReseedOnQuestEnabled(host)`: toggles or queries kernel quest-enter auto-reseeding (`AutoReseedOnQuest` in `mhw_rng.ini`, default `false`). When enabled, `mhw_rng` re-rolls `MasterSeed` on `mhw.world.quest_enter` strictly outside `g_registryMx`, before external subscribers run, and only while `Takeover` or `Selective` mode is active and not suppressed (`quest_leave` preserves the finished hunt's seed).
+- `MhwRng_HostSetAutoReseedSuppressed(host, selfId, suppressed)` / `MhwRng_HostIsAutoReseedSuppressed(host)`: owner-tracked suppression lock keyed by `selfId` (automatically released by `plugin_host` if your plugin unloads or hot-reloads).
+- **Deterministic Replay / TAS Contract**: Plugins enforcing deterministic playback or recording (e.g., `rng_tas.dll`) MUST call `MhwRng_HostSetAutoReseedSuppressed(host, selfId, true)` across all active deterministic sessions (`Playing`, `Verify`, `Paused`, `Step`, `Restarting`, `Recording`, `TakeOverRecord`) and release it (`false`) on return to `Idle` / `Stop` / `Shutdown`, preventing `mhw.world.quest_enter` from mutating the tape's `MasterSeed` mid-run. When starting a **fresh** recording while `MhwRng_HostIsAutoReseedOnQuestEnabled(host)` is true, roll a fresh entropy seed via `MhwRng_HostGenerateRandomSeed(host)` + `SetMasterSeed(seed, /*resetEpoch=*/true)` strictly **before** initiating quest departure/restart (whereas `TakeOverRecord` splices preserve the prefix tape's seed).
 
 ### Hook Decision Flow (`MhwRngHookDesc` + `MhwRngDrawContext`)
 - Set `hk.flags = kMhwRngHookPre | kMhwRngHookPost | kMhwRngHookObserveOnly`.

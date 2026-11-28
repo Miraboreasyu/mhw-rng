@@ -264,8 +264,61 @@ std::uintptr_t             g_sInstanceAddr = 0;
 
 std::atomic<std::uint32_t> g_engineMode{kMhwRngModeSelective};
 std::atomic<bool>          g_protectSaveSeeds{true};
+std::atomic<bool>          g_autoReseedOnQuest{false};
 std::atomic<std::uint64_t> g_masterSeed{12345ULL};
 std::atomic<std::uint64_t> g_seedEpoch{1ULL};
+std::atomic<std::uint64_t> g_entropyCounter{0ULL};
+std::atomic<std::uint64_t> g_lastGeneratedSeed{0ULL};
+
+using BCryptGenRandomFn = long (WINAPI*)(void*, unsigned char*, unsigned long, unsigned long);
+using RtlGenRandomFn    = unsigned char (WINAPI*)(void*, unsigned long);
+
+std::atomic<int>           g_osRngInitState{0}; // 0=uninit, 1=initing, 2=ready
+BCryptGenRandomFn          g_fnBCryptGenRandom = nullptr;
+RtlGenRandomFn             g_fnRtlGenRandom    = nullptr;
+
+bool TryReadOsCsprng64(std::uint64_t& outVal) noexcept {
+    int st = g_osRngInitState.load(std::memory_order_acquire);
+    if (st != 2) {
+        int expected = 0;
+        if (st == 0 && g_osRngInitState.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
+            if (HMODULE hBcrypt = ::LoadLibraryA("bcrypt.dll")) {
+                g_fnBCryptGenRandom = reinterpret_cast<BCryptGenRandomFn>(
+                    ::GetProcAddress(hBcrypt, "BCryptGenRandom"));
+            }
+            if (!g_fnBCryptGenRandom) {
+                if (HMODULE hAdv = ::LoadLibraryA("advapi32.dll")) {
+                    g_fnRtlGenRandom = reinterpret_cast<RtlGenRandomFn>(
+                        ::GetProcAddress(hAdv, "SystemFunction036"));
+                }
+            }
+            g_osRngInitState.store(2, std::memory_order_release);
+        } else {
+            while (g_osRngInitState.load(std::memory_order_acquire) != 2) {
+                _mm_pause();
+            }
+        }
+    }
+
+    std::uint64_t buf = 0ULL;
+    if (g_fnBCryptGenRandom) {
+        // BCRYPT_USE_SYSTEM_PREFERRED_RNG = 0x00000002UL
+        if (g_fnBCryptGenRandom(nullptr,
+                                reinterpret_cast<unsigned char*>(&buf),
+                                static_cast<unsigned long>(sizeof(buf)),
+                                0x00000002UL) == 0L) {
+            outVal = buf;
+            return true;
+        }
+    }
+    if (g_fnRtlGenRandom) {
+        if (g_fnRtlGenRandom(&buf, static_cast<unsigned long>(sizeof(buf))) != 0U) {
+            outVal = buf;
+            return true;
+        }
+    }
+    return false;
+}
 
 LifecycleEventSinkFn       g_lifecycleSink = nullptr;
 
@@ -1398,6 +1451,7 @@ void Init(std::uintptr_t exeBase, std::uintptr_t exeEnd, const app::Config& cfg)
     const std::uint32_t bootMode = (cfg.bootMode <= kMhwRngModeSelective) ? cfg.bootMode : kMhwRngModeSelective;
     g_engineMode.store(bootMode, std::memory_order_release);
     g_protectSaveSeeds.store(cfg.protectSaveSeeds, std::memory_order_release);
+    g_autoReseedOnQuest.store(cfg.autoReseedOnQuest, std::memory_order_release);
     g_seedEpoch.store(1ULL, std::memory_order_release);
 
     ApplyConfigRules(cfg, false);
@@ -1437,6 +1491,50 @@ void SetProtectSaveSeeds(bool enabled) noexcept {
 
 bool IsProtectSaveSeedsEnabled() noexcept {
     return g_protectSaveSeeds.load(std::memory_order_acquire);
+}
+
+std::uint64_t GenerateEntropySeed64() noexcept {
+    std::uint64_t osRand = 0ULL;
+    (void)TryReadOsCsprng64(osRand);
+
+    LARGE_INTEGER qpc{};
+    ::QueryPerformanceCounter(&qpc);
+    FILETIME ft{};
+    ::GetSystemTimeAsFileTime(&ft);
+    const std::uint64_t ft64   = (static_cast<std::uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
+    const std::uint64_t tsc    = __rdtsc();
+    const std::uint64_t pidTid = (static_cast<std::uint64_t>(::GetCurrentProcessId()) << 32) ^
+                                 static_cast<std::uint64_t>(::GetCurrentThreadId());
+    const std::uint64_t seq    = g_entropyCounter.fetch_add(1ULL, std::memory_order_relaxed) + 1ULL;
+
+    std::uint64_t z = osRand ^
+                      (static_cast<std::uint64_t>(qpc.QuadPart) * 0x9E3779B97F4A7C15ULL) ^
+                      (ft64 * 0xBF58476D1CE4E5B9ULL) ^
+                      tsc ^
+                      (pidTid * 0x94D049BB133111EBULL) ^
+                      (seq * 0xD6E8FEB86659FD93ULL);
+    std::uint64_t a   = SplitMix64(z);
+    std::uint64_t out = SplitMix64(a);
+
+    std::uint64_t prev = g_lastGeneratedSeed.load(std::memory_order_relaxed);
+    for (;;) {
+        while (out == 0ULL || out == prev) {
+            out = SplitMix64(z);
+        }
+        if (g_lastGeneratedSeed.compare_exchange_weak(
+                prev, out, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+            return out;
+        }
+    }
+}
+
+bool SetAutoReseedOnQuest(bool enabled) noexcept {
+    g_autoReseedOnQuest.store(enabled, std::memory_order_release);
+    return true;
+}
+
+bool IsAutoReseedOnQuestEnabled() noexcept {
+    return g_autoReseedOnQuest.load(std::memory_order_acquire);
 }
 
 std::uint32_t NormalizeUserSiteAddress(std::uint64_t rawAddr, bool* outWasCallInsn) noexcept {
@@ -2792,4 +2890,16 @@ MHW_RNG_API std::uint32_t MhwRng_CaptureCallerRvas(const MhwRngDrawContext* ctx,
                                                    std::uint32_t* outRvas,
                                                    std::uint32_t maxDepth) {
     return rng::CaptureCallerRvas(ctx, outRvas, maxDepth);
+}
+
+MHW_RNG_API std::uint64_t MhwRng_GenerateRandomSeed() {
+    return rng::GenerateEntropySeed64();
+}
+
+MHW_RNG_API bool MhwRng_SetAutoReseedOnQuest(bool enabled) {
+    return rng::SetAutoReseedOnQuest(enabled);
+}
+
+MHW_RNG_API bool MhwRng_IsAutoReseedOnQuestEnabled() {
+    return rng::IsAutoReseedOnQuestEnabled();
 }

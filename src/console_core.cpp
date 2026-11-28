@@ -443,6 +443,16 @@ std::vector<std::string> BuildCompletionCandidates(const CompletionContext& ctx)
                 AddCandidateUnique(pool, "on");
                 AddCandidateUnique(pool, "off");
             }
+        } else if (cmd == "seed") {
+            if (argIdx == 1U) {
+                AddCandidateUnique(pool, "random");
+                AddCandidateUnique(pool, "auto");
+            } else if (argIdx == 2U && ctx.priorTokens.size() > (skip + 1U) &&
+                       LowerAscii(ctx.priorTokens[skip + 1U]) == "auto") {
+                AddCandidateUnique(pool, "on");
+                AddCandidateUnique(pool, "off");
+                AddCandidateUnique(pool, "status");
+            }
         } else if (cmd == "save" || cmd == "snap" || cmd == "restore" || cmd == "loadstate") {
             if (argIdx == 1U) {
                 for (const auto& s : cmd_router::ListSavedSnapshotNames()) {

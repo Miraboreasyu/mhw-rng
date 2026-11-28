@@ -1,6 +1,6 @@
-# `mhw_rng` 核心框架与插件 SDK（v3.5）技术文档
+# `mhw_rng` 核心框架与插件 SDK（v3.6）技术文档
 
-本文档说明 `mhw_rng` 随机数接管框架的职责划分、底层 Hook 点位、MASM 寄存器现场捕获层、复合条件槽数据结构、多插件 Hook 链与后置过滤机制、内置世界服务层（`mhw_world.dll`）、插件热重载流程以及插件 SDK（`kMhwRngApiVersion == 3`，向后兼容至 v3.5 扩展）接口规范。目标客户端版本为《怪物猎人：世界 冰原》Steam 15.23（Build 15539686，默认镜像基址 `0x140000000`）。
+本文档说明 `mhw_rng` 随机数接管框架的职责划分、底层 Hook 点位、MASM 寄存器现场捕获层、复合条件槽数据结构、多插件 Hook 链与后置过滤机制、内置世界服务层（`mhw_world.dll`）、插件热重载流程以及插件 SDK（`kMhwRngApiVersion == 3`，向后兼容并追加扩展至 v3.6）接口规范。目标客户端版本为《怪物猎人：世界 冰原》Steam 15.23（Build 15539686，默认镜像基址 `0x140000000`）。
 
 > [!NOTE]
 > **职责边界与延伸阅读**
@@ -59,7 +59,7 @@ flowchart TD
 | :--- | :--- | :--- | :--- |
 | 核心模块 | `nativePC\plugins\mhw_rng.dll` | [dllmain.cpp](../src/dllmain.cpp)、[console_core.cpp](../src/console_core.cpp)、[console_overlay.cpp](../src/console_overlay.cpp)、[rng_trampolines.asm](../src/rng_trampolines.asm)、[rng_engine.cpp](../src/rng_engine.cpp)、[plugin_host.cpp](../src/plugin_host.cpp)、[hook.cpp](../src/hook.cpp) | 底层 Hook、游戏内终端窗口 (DX11/DX12/HDR + Readline + Tab 补全)、MASM 寄存器捕获、复合槽表、事件总线与服务宿主 |
 | 世界服务提供者 | `nativePC\plugins\mhw_rng\mhw_world.dll` | [world_plugin.cpp](../world/world_plugin.cpp) | 暴露 `"mhw.world"` v1 服务、轮询 15.23 世界单例触发 `"mhw.world.*"` 事件、主线程排空 HUD 弹窗、`$rng world` 指令 |
-| 配置文件 | `nativePC\plugins\mhw_rng.ini` | [mhw_rng.ini](../mhw_rng.ini)、[log_config.cpp](../src/log_config.cpp) | 启动模式 `BootMode`、存档种子保护 `ProtectSaveSeeds`、初始 `MasterSeed`、自动加载插件开关、按地址配置的 `[SlotOverrides]` |
+| 配置文件 | `nativePC\plugins\mhw_rng.ini` | [mhw_rng.ini](../mhw_rng.ini)、[log_config.cpp](../src/log_config.cpp) | 启动模式 `BootMode`、存档种子保护 `ProtectSaveSeeds`、初始 `MasterSeed`（支持整数或 `random`/`rand`/`auto`）、`AutoReseedOnQuest`（默认 `false`）、自动加载插件开关、按地址配置的 `[SlotOverrides]` |
 | 热加载缓存目录 | `nativePC\plugins\mhw_rng\.hotload\` | [plugin_host.cpp](../src/plugin_host.cpp#L278-L295) | 运行时自动创建的隐藏目录，存放影拷贝后的临时 DLL |
 | 插件 SDK 与配套头文件 | *(纯头文件，无需链接 `.lib`)* | [mhw_rng_api.h](../include/mhw_rng_api.h)、[mhw_rng_math.h](../include/mhw_rng_math.h)、[mhw_1523_world.h](../include/mhw_1523_world.h)、[mhw_world_api.h](../include/mhw_world_api.h)、[mhw_catalog_api.h](../include/mhw_catalog_api.h) | 核心 C ABI、纯头文件数学/SEH 读取器、15.23 偏移常量与 `"mhw.world"` / `"mhw.catalog"` 服务 ABI |
 | 官方插件：`inspector` | `nativePC\plugins\mhw_rng\rng_inspector.dll` | [inspector_plugin.cpp](https://github.com/Miraboreasyu/mhw-rng-inspector/blob/main/inspector_plugin.cpp) | 详见《`rng_inspector` 插件技术文档》([README.md](https://github.com/Miraboreasyu/mhw-rng-inspector/blob/main/README.md)) |
@@ -209,7 +209,7 @@ Windows 的 `LoadLibrary` 会锁定磁盘上的目标 DLL 文件，导致游戏�
 
 ---
 
-## 六、插件开发接口规范（Plugin SDK v3.5）
+## 六、插件开发接口规范（Plugin SDK v3.6）
 
 核心微内核只需包含单一头文件 [mhw_rng_api.h](../include/mhw_rng_api.h)，无需链接任何导入库；需要数学/15.23 结构辅助或跨插件服务时，可按需额外包含 Companion SDK 头文件（[mhw_rng_math.h](../include/mhw_rng_math.h)、[mhw_1523_world.h](../include/mhw_1523_world.h)、[mhw_world_api.h](../include/mhw_world_api.h)、[mhw_catalog_api.h](../include/mhw_catalog_api.h)）。`rng_steam.dll` 有意保持仅依赖 `mhw_rng_api.h`，作为纯粹的微内核开发范例。
 
@@ -239,6 +239,7 @@ Windows 的 `LoadLibrary` 会锁定磁盘上的目标 DLL 文件，导致游戏�
 | 命令与元数据 | `RegisterSubcommand` / `RegisterSubcommandCompleter` / `RegisterSiteMeta` / `SetFallbackMetaResolver` / `QuerySiteMeta` / `FormatSlotCustom` | 注册 `$rng <subcmd>` 子命令、多级 Tab 补全回调、站点别名、描述及词典解析器（也可用 `MhwRng_Register*Bi` 与 `MhwRng_Tr` 头文件内联辅助） |
 | 主线程与事件总线 | `RegisterMainThreadTick` / `UnregisterMainThreadTick` / `SubscribeEvent` / `UnsubscribeEvent` / `EmitEvent` | 挂载每帧主线程轮询回调（通过 `sKeyboard::move` 驱动及 `MhwRng_PumpMainThreadTicks()` 触发）、按精确名/`prefix.*`/`*` 订阅主题消息（递归上限 8 层） |
 | 跨插件服务注册表 | `RegisterService` / `UnregisterService` / `AcquireService` / `ReleaseService` + `MhwRngServiceGuard<T>` | 64 槽位命名版本化服务表，使用原子 `generation` 与 `inFlightRefs` 在热卸载/热重载前排空所有活跃租约，防止悬空函数指针 |
+| 熵种子与进图重抽控制（v3.6） | `GenerateRandomSeed` / `SetAutoReseedOnQuest` / `IsAutoReseedOnQuestEnabled` / `SetAutoReseedSuppressed` / `IsAutoReseedSuppressed`（建议走 `MhwRng_Host*` 辅助） | 懒加载 OS CSPRNG 生成 64 位熵种子；开关进本自动重抽；由宿主追踪持有插件 `selfId` 的抑制锁（插件卸载/重载时自动释放） |
 
 ### 3. 插件线程安全与编写约束
 1. **锁顺序要求**：插件内部若使用互斥锁保护自有状态，应将其视为纯叶子锁，**不要在持有插件内部互斥锁的同时调用 `host->...` 接口**。原因在于宿主执行 `FormatSlotCustom` 等查询时可能从外部调用插件回调，若插件持锁反向调用宿主或槽位接口，容易引入锁顺序反转。
@@ -313,7 +314,7 @@ cl.exe /nologo /std:c++17 /O2 /EHsc /MT /utf-8 /I "include" rng_meal.cpp /LD /Fe
 - `$rng plugins` / `load <name>` / `unload <name>` / `reload [name|ini]`：查询、加载、卸载或热重载子插件（无参 `reload` 重读 `mhw_rng.ini`、保留运行时切换的 `Mode`/`Seed` 除非 INI 有修改、重跑 `AutoExec` 并重载全部插件；`reload ini` 强制按 INI 覆写）。
 - `$rng lang [zh|en|...]` / `$rng chat [on|off]` / `$rng exec <file> [quiet]`：切换输出语言（广播 `kMhwRngEventLanguageChanged` 生命周期事件，并通过 `SelectText` 的 `active -> en -> zh -> first -> fallback` 回退链即时切换已注册文本）；切换是否同步输出到游戏原版聊天框；从脚本批量执行长命令（支持 `;`/`#`/`//` 注释与 `AutoExec` 开机自启）。
 - **游戏内内置命令行终端窗口**（`ConsoleEnabled = true`，默认快捷键 `` ` `` / `~`，可通过 `KeyToggleConsole` 自定义）：基于 `cD3DRender::present` + `sKeyboard::move` 链式 Hook 与 `ConsoleWndProc` 窗口过程子类化实现，支持 DirectX 11 / DirectX 12 与 SDR / HDR10（ST.2084 PQ）/ scRGB 适配；开启后清空 `sKeyboard` 按键状态防误触，提供 UTF-8 Readline 行编辑（`Ctrl+A/E/B/F/W/U/K/Y/L/C/V/R`、上下方向键历史、`PgUp/PgDn`/滚轮翻页）、完整的中文 / CJK 输入法组字与内联候选条渲染（`WM_IME_*` + `ImmSetCompositionWindow`）、鼠标拖拽/双击选词/三击选行与剪贴板复制，以及基于已加载插件注册表的动态 `Tab` / `Shift+Tab` 自动补全（终端内可省略 `$rng` 前缀，`clear`/`cls` 清屏），默认关闭原版聊天框同步回显（`ShowChatFeedback = false`）以免刷屏。若游戏同时安装 SharpPluginLoader，需使用仓库 [patches/spl/winmm.dll](../patches/spl/winmm.dll) 以避免回标题 DXGI `ResizeBuffers` 重挂窗口过程成环导致输入法与按键失灵（见 [SPL 补丁说明](../patches/spl/README.md)）。
-- `$rng selective` / `on` / `off` / `observe` / `seed <u64>` / `reset` / `clearall`：切换按需接管/全局接管/直通/仅观测模式、修改总种子、递增轮次、清空所有槽覆盖规则。
+- `$rng selective` / `on` / `off` / `observe` / `seed [<u64>|random|rand|reroll|auto [on|off|status]]` / `reset` / `clearall`：切换按需接管/全局接管/直通/仅观测模式、查询或修改总种子（`MasterSeed = random` 使用 `rng::GenerateEntropySeed64()`：懒加载 `bcrypt.dll!BCryptGenRandom` 回退 `advapi32.dll!SystemFunction036` 并混合高精度时钟/PID/TID/原子计数经双轮 `SplitMix64` 生成非零非重复 64 位种子，零新增静态 PE 导入；普通 `$rng reload` 保留当前运行态种子，`$rng reload ini` 重新掷骰）、控制进本自动重抽（在 `mhw.world.quest_enter` 经 `EmitEventInternal` 于 `g_registryMx` 锁外且早于外部订阅者触发，严格受 `Takeover`/`Selective` 与 `!IsAutoReseedSuppressed()` 门控，`quest_leave` 保留本局结束种子；启用或被插件抑制时 `$rng status` 附加 `AutoReseed:ON` / `AutoReseed:ON(Locked:<plugin>)`；抑制锁由 `g_autoReseedSuppressors` 按插件 `selfId` 追踪并在卸载/停机时自动清理）、递增轮次、清空所有槽覆盖规则。
 - `$rng save [name]` / `restore [name]` / `saves`：保存、恢复与列出内存中的 RNG 全表二进制状态快照。
 - `$rng rawfix` / `rawseed` / `rawseq` / `rawbypass` / `rawclear`：在不加载任何插件的情况下直接按数值 RVA 操作固定值、自定义种子、序列、直通与清理。
 
