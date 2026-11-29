@@ -126,6 +126,7 @@ int main(int argc, char** argv) {
         { "plugin_names",       "Test 26: Plugin shortName rules ([a-z_], 1..24) & collision auto-suffix", &RunSuite_PluginNames       },
         { "kernel_beacon",      "Test 27: Hidden check/self_check, seed27 beacon & stealth checks",       &RunSuite_KernelBeacon      },
         { "sdk_v36_seed",       "Test 28: SDK v3.6 entropy seed, INI random, quest auto-reseed & locks",  &RunSuite_SdkV36Seed        },
+        { "sdk_v37_fastbypass", "Test 29: SDK v3.7 O(1) tags, sharded in-flight & TLS fast-bypass",       &RunSuite_SdkV37FastBypass  },
     };
 
     bool listOnly = false;
@@ -153,7 +154,7 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    std::printf("=== MHW RNG Microkernel v3.6 + Official Plugin Audit Suite ===\n");
+    std::printf("=== MHW RNG Microkernel v3.7 + Official Plugin Audit Suite ===\n");
 
     auto* img = static_cast<std::uint8_t*>(
         ::VirtualAlloc(nullptr, kImageSize, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
@@ -326,7 +327,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     if (filters.empty()) {
-        std::printf("=== ALL MICROKERNEL v3.6 & OFFICIAL PLUGIN AUDIT TESTS PASSED ===\n");
+        std::printf("=== ALL MICROKERNEL v3.7 & OFFICIAL PLUGIN AUDIT TESTS PASSED ===\n");
     } else {
         std::printf("=== FILTERED AUDIT PASSED (%zu suite(s)) ===\n", ranCount);
     }

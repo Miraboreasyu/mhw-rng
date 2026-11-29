@@ -99,3 +99,4 @@ bool RunSuite_WorldE2E(TestEnv& env);
 bool RunSuite_PluginNames(TestEnv& env);
 bool RunSuite_KernelBeacon(TestEnv& env);
 bool RunSuite_SdkV36Seed(TestEnv& env);
+bool RunSuite_SdkV37FastBypass(TestEnv& env);

@@ -86,6 +86,14 @@ std::uint32_t __fastcall CaptureCallerRvas(const MhwRngDrawContext* ctx,
                                            std::uint32_t* outRvas,
                                            std::uint32_t maxDepth) noexcept;
 
+// Thread-local fast-path bypass (v3.7) & internal hot-path diagnostics
+void          PushThreadFastBypass() noexcept;
+void          PopThreadFastBypass() noexcept;
+std::uint32_t GetThreadFastBypassDepth() noexcept;
+std::uint32_t GetInstanceTagCount() noexcept;
+void          ClearInstanceTagsForTest() noexcept;
+std::uint32_t SumInFlightHookCallsForTest() noexcept;
+
 // Original trampoline setters
 void SetOrigMtRandomCtorSeed(void* fn) noexcept;
 void SetOrigMtRandomCtorDefault(void* fn) noexcept;

@@ -244,7 +244,73 @@ std::atomic<std::uint32_t> g_activeSlotCount{0};
 SlotHookEntry              g_hookEntries[kMaxSlotHooks]{};
 RvaHookChain               g_hookChains[kMaxHookChains]{};
 std::mutex                 g_hookRegMx;
-std::atomic<std::uint32_t> g_inFlightHookCalls{0};
+
+constexpr std::uint32_t    kInFlightShardCount = 64U;
+constexpr std::uint32_t    kInFlightShardMask  = kInFlightShardCount - 1U;
+#pragma warning(push)
+#pragma warning(disable : 4324)
+struct alignas(64) InFlightShard {
+    std::atomic<std::uint32_t> count{0U};
+};
+#pragma warning(pop)
+InFlightShard              g_inFlightShards[kInFlightShardCount]{};
+
+thread_local std::uint32_t g_tlsFastBypassDepth = 0U;
+// Exact 16-byte MHW `MtRandom` layout (`uint32_t[4]` at +0x00..+0x0C, no vtable).
+// Non-zero initial state so global `MtRandom::sInstance` fast-bypass never hits all-zero trap.
+alignas(16) thread_local std::uint32_t g_tlsFastPrng[4] = {
+    0x9E3779B9U, 0x243F6A88U, 0xB7E15162U, 0x6A09E667U
+};
+
+inline std::uint32_t GetThreadInFlightShardIdx() noexcept {
+    thread_local std::uint32_t tlsShardIdx = kInFlightShardCount;
+    if (tlsShardIdx >= kInFlightShardCount) {
+        const std::uint32_t tid = static_cast<std::uint32_t>(::GetCurrentThreadId());
+        tlsShardIdx = ((tid * 0x9E3779B1U) >> 26) & kInFlightShardMask;
+    }
+    return tlsShardIdx;
+}
+
+inline std::uint32_t EnterInFlightHookCall() noexcept {
+    const std::uint32_t shard = GetThreadInFlightShardIdx();
+    g_inFlightShards[shard].count.fetch_add(1U, std::memory_order_seq_cst);
+    return shard;
+}
+
+inline void LeaveInFlightHookCall(std::uint32_t shard) noexcept {
+    g_inFlightShards[shard].count.fetch_sub(1U, std::memory_order_acq_rel);
+}
+
+inline std::uint32_t SumInFlightHookCallsSeqCst() noexcept {
+    std::uint32_t total = 0U;
+    for (std::uint32_t i = 0U; i < kInFlightShardCount; ++i) {
+        total += g_inFlightShards[i].count.load(std::memory_order_seq_cst);
+    }
+    return total;
+}
+
+inline void WaitForInFlightHooksDrain() noexcept {
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    for (std::uint32_t i = 0U; i < kInFlightShardCount; ++i) {
+        while (g_inFlightShards[i].count.load(std::memory_order_seq_cst) != 0U) {
+            _mm_pause();
+        }
+    }
+}
+
+inline void ComputeMtRandomSphereOut(std::uint32_t u1, std::uint32_t u2, float* outVec3) noexcept {
+    const float u1f   = static_cast<float>(static_cast<std::int64_t>(static_cast<std::uint64_t>(u1)));
+    const float u2f   = static_cast<float>(static_cast<std::int64_t>(static_cast<std::uint64_t>(u2)));
+    const float z     = (u1f * kFloatInv2Pow32 + u1f * kFloatInv2Pow32) - 1.0f;
+    const float rSq   = 1.0f - z * z;
+    const float rXY   = (rSq > 0.0f) ? std::sqrt(rSq) : 0.0f;
+    const float angle = u2f * kFloatTwoPiOver2P32;
+
+    outVec3[1] = z;
+    outVec3[0] = std::cos(angle) * rXY;
+    outVec3[2] = std::sin(angle) * rXY;
+}
+
 std::uint32_t              g_nextHandleGen = 1U;
 std::uint64_t              g_nextRegSeq    = 1ULL;
 
@@ -340,6 +406,7 @@ struct PrivateInstanceEntry {
     std::atomic<std::uint32_t>  policy{kMhwRngInstAuto};
 };
 PrivateInstanceEntry       g_instanceTags[kMaxInstanceTags]{};
+std::atomic<std::uint32_t> g_instanceTagCount{0U};
 std::atomic<std::uint32_t> g_tagRingCursor{0U};
 std::mutex                 g_instPolicyMx;
 
@@ -357,10 +424,12 @@ void EmitLifecycleEvent(std::uint32_t eventKind, std::uint64_t prevVal) noexcept
 
 void TagExplicitlySeededInstance(std::uintptr_t instancePtr, std::uint64_t epoch) noexcept {
     if (!instancePtr || instancePtr == g_sInstanceAddr) return;
-    for (std::uint32_t i = 0; i < kMaxInstanceTags; ++i) {
-        if (g_instanceTags[i].ptr.load(std::memory_order_relaxed) == instancePtr) {
-            g_instanceTags[i].epoch.store(epoch, std::memory_order_release);
-            return;
+    if (g_instanceTagCount.load(std::memory_order_acquire) != 0U) {
+        for (std::uint32_t i = 0; i < kMaxInstanceTags; ++i) {
+            if (g_instanceTags[i].ptr.load(std::memory_order_relaxed) == instancePtr) {
+                g_instanceTags[i].epoch.store(epoch, std::memory_order_release);
+                return;
+            }
         }
     }
     std::lock_guard<std::mutex> lk(g_instPolicyMx);
@@ -378,9 +447,13 @@ void TagExplicitlySeededInstance(std::uintptr_t instancePtr, std::uint64_t epoch
             break;
         }
     }
+    const bool wasEmpty = (g_instanceTags[idx].ptr.load(std::memory_order_relaxed) == 0U);
     g_instanceTags[idx].policy.store(kMhwRngInstAuto, std::memory_order_relaxed);
     g_instanceTags[idx].ptr.store(instancePtr, std::memory_order_relaxed);
     g_instanceTags[idx].epoch.store(epoch, std::memory_order_release);
+    if (wasEmpty) {
+        g_instanceTagCount.fetch_add(1U, std::memory_order_release);
+    }
 }
 
 void QueryInstanceTagInfo(std::uintptr_t instancePtr,
@@ -390,6 +463,7 @@ void QueryInstanceTagInfo(std::uintptr_t instancePtr,
     outExplicitSeeded = false;
     outPolicy         = kMhwRngInstAuto;
     if (!instancePtr || instancePtr == g_sInstanceAddr) return;
+    if (g_instanceTagCount.load(std::memory_order_acquire) == 0U) return;
     for (std::uint32_t i = 0; i < kMaxInstanceTags; ++i) {
         if (g_instanceTags[i].ptr.load(std::memory_order_relaxed) == instancePtr) {
             outPolicy         = g_instanceTags[i].policy.load(std::memory_order_acquire);
@@ -841,13 +915,14 @@ DrawExecResult ExecuteRngDraw(MhwRngSourceKind srcKind,
         if (instExplicit) baseCallFlags |= kMhwRngDrawFlagInstExplicitSeeded;
     }
 
-    // Lock-free fast probe before taking an RMW on `g_inFlightHookCalls`
+    // Lock-free fast probe before taking an RMW on our thread-local `g_inFlightShards` cache line
     std::uint16_t chainIdx = DecodeChainIdx(baseSlot->hookChainIdxPlus1.load(std::memory_order_acquire));
     std::uint32_t obsCount = g_obsCount.load(std::memory_order_acquire);
     const bool enteredInFlight = (chainIdx < kMaxHookChains || obsCount != 0U);
+    std::uint32_t inFlightShard = 0U;
     if (enteredInFlight) {
-        // Full seq_cst Dekker barrier pairs with writer's seq_cst publish + g_inFlightHookCalls check.
-        g_inFlightHookCalls.fetch_add(1U, std::memory_order_seq_cst);
+        // Full seq_cst Dekker barrier pairs with writer's seq_cst publish + WaitForInFlightHooksDrain.
+        inFlightShard = EnterInFlightHookCall();
         chainIdx = DecodeChainIdx(baseSlot->hookChainIdxPlus1.load(std::memory_order_seq_cst));
         obsCount = g_obsCount.load(std::memory_order_seq_cst);
     }
@@ -897,7 +972,7 @@ DrawExecResult ExecuteRngDraw(MhwRngSourceKind srcKind,
         if (chain || obsCount != 0U) {
             FirePostHooksAndObservers(chain, 0U, true, rva, srcKind, ctx, obsCount);
         }
-        if (enteredInFlight) g_inFlightHookCalls.fetch_sub(1U, std::memory_order_acq_rel);
+        if (enteredInFlight) LeaveInFlightHookCall(inFlightShard);
 
         out.bypassed   = true;
         out.mode       = kMhwRngSlotBypass;
@@ -1232,7 +1307,7 @@ DrawExecResult ExecuteRngDraw(MhwRngSourceKind srcKind,
         out.val0 = peer_beacon::MaybeEncodeCritSeed(g_exeBase, rva, out.val0);
     }
     if (enteredInFlight) {
-        g_inFlightHookCalls.fetch_sub(1U, std::memory_order_acq_rel);
+        LeaveInFlightHookCall(inFlightShard);
     }
     return out;
 }
@@ -1248,13 +1323,13 @@ void FillSnapshotLocked(const RngSlot& src,
     auto countChain = [](const RngSlot& slot) -> std::uint8_t {
         std::uint16_t cIdx = DecodeChainIdx(slot.hookChainIdxPlus1.load(std::memory_order_acquire));
         if (cIdx >= kMaxHookChains) return 0U;
-        g_inFlightHookCalls.fetch_add(1U, std::memory_order_seq_cst);
+        const std::uint32_t shard = EnterInFlightHookCall();
         cIdx = DecodeChainIdx(slot.hookChainIdxPlus1.load(std::memory_order_seq_cst));
         std::uint8_t cnt = 0U;
         if (cIdx < kMaxHookChains && g_hookChains[cIdx].inUse) {
             cnt = static_cast<std::uint8_t>(g_hookChains[cIdx].count);
         }
-        g_inFlightHookCalls.fetch_sub(1U, std::memory_order_acq_rel);
+        LeaveInFlightHookCall(shard);
         return cnt;
     };
 
@@ -1310,9 +1385,7 @@ bool RebuildChainForRvaLocked(std::uint32_t normRva, RngSlot* baseSlot) {
     const std::uint16_t oldChainIdx = DecodeChainIdx(baseSlot->hookChainIdxPlus1.load(std::memory_order_acquire));
     if (mCount == 0U) {
         baseSlot->hookChainIdxPlus1.store(0U, std::memory_order_seq_cst);
-        while (g_inFlightHookCalls.load(std::memory_order_seq_cst) != 0U) {
-            _mm_pause();
-        }
+        WaitForInFlightHooksDrain();
         if (oldChainIdx < kMaxHookChains) {
             g_hookChains[oldChainIdx] = RvaHookChain{};
         }
@@ -1348,9 +1421,7 @@ bool RebuildChainForRvaLocked(std::uint32_t normRva, RngSlot* baseSlot) {
     }
 
     baseSlot->hookChainIdxPlus1.store(static_cast<std::uint16_t>(newChainIdx + 1U), std::memory_order_seq_cst);
-    while (g_inFlightHookCalls.load(std::memory_order_seq_cst) != 0U) {
-        _mm_pause();
-    }
+    WaitForInFlightHooksDrain();
     if (oldChainIdx < kMaxHookChains) {
         g_hookChains[oldChainIdx] = RvaHookChain{};
     }
@@ -1375,9 +1446,7 @@ void PublishObserverSnapshotLocked() {
     }
     g_obsActiveIdx.store(nextIdx, std::memory_order_seq_cst);
     g_obsCount.store(dst.count, std::memory_order_seq_cst);
-    while (g_inFlightHookCalls.load(std::memory_order_seq_cst) != 0U) {
-        _mm_pause();
-    }
+    WaitForInFlightHooksDrain();
 }
 
 MhwRngHookHandle MakeHookHandle(std::uint32_t slotIdx) noexcept {
@@ -1474,6 +1543,16 @@ void Shutdown() {
         delete[] toFree;
     }
     g_activeSlotCount.store(0U, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> ilk(g_instPolicyMx);
+        for (std::uint32_t i = 0; i < kMaxInstanceTags; ++i) {
+            g_instanceTags[i].ptr.store(0U, std::memory_order_relaxed);
+            g_instanceTags[i].epoch.store(0ULL, std::memory_order_relaxed);
+            g_instanceTags[i].policy.store(kMhwRngInstAuto, std::memory_order_relaxed);
+        }
+        g_tagRingCursor.store(0U, std::memory_order_relaxed);
+        g_instanceTagCount.store(0U, std::memory_order_release);
+    }
     peer_beacon::ClearAllTaint();
     peer_beacon::ResetDecoders();
 }
@@ -1777,12 +1856,12 @@ void ClearSlotAllConditions(std::uint32_t rva) noexcept {
         if ((k >> 32) == 0ULL) {
             std::uint16_t cIdx = DecodeChainIdx(g_slots[i].hookChainIdxPlus1.load(std::memory_order_acquire));
             if (cIdx < kMaxHookChains) {
-                g_inFlightHookCalls.fetch_add(1U, std::memory_order_acq_rel);
-                cIdx = DecodeChainIdx(g_slots[i].hookChainIdxPlus1.load(std::memory_order_acquire));
+                const std::uint32_t shard = EnterInFlightHookCall();
+                cIdx = DecodeChainIdx(g_slots[i].hookChainIdxPlus1.load(std::memory_order_seq_cst));
                 if (cIdx < kMaxHookChains && g_hookChains[cIdx].inUse && g_hookChains[cIdx].count > 0U) {
                     keepOwner = g_hookChains[cIdx].firstOwnerId;
                 }
-                g_inFlightHookCalls.fetch_sub(1U, std::memory_order_acq_rel);
+                LeaveInFlightHookCall(shard);
             }
         }
         std::uint32_t* toFree = nullptr;
@@ -1957,8 +2036,7 @@ void UnregisterSlotHookHandle(MhwRngPluginId ownerId, MhwRngHookHandle handle) n
             if (RngSlot* baseSlot = FindExistingCompositeSlot(MakeCompositeKey(normRva, 0U))) {
                 RebuildChainForRvaLocked(normRva, baseSlot);
             } else {
-                std::atomic_thread_fence(std::memory_order_seq_cst);
-                while (g_inFlightHookCalls.load(std::memory_order_seq_cst) != 0U) _mm_pause();
+                WaitForInFlightHooksDrain();
             }
             g_hookEntries[i] = SlotHookEntry{};
             return;
@@ -1984,8 +2062,7 @@ void UnregisterSlotHook(MhwRngPluginId ownerId, std::uint32_t rva) noexcept {
     if (RngSlot* baseSlot = FindExistingCompositeSlot(MakeCompositeKey(norm, 0U))) {
         RebuildChainForRvaLocked(norm, baseSlot);
     } else {
-        std::atomic_thread_fence(std::memory_order_seq_cst);
-        while (g_inFlightHookCalls.load(std::memory_order_seq_cst) != 0U) _mm_pause();
+        WaitForInFlightHooksDrain();
     }
     for (std::uint16_t idx : removed) {
         g_hookEntries[idx] = SlotHookEntry{};
@@ -2083,10 +2160,7 @@ void DetachAllHooksForPluginAndWait(MhwRngPluginId ownerId) noexcept {
         if (obsChanged) {
             PublishObserverSnapshotLocked();
         } else if (!removedEntries.empty()) {
-            std::atomic_thread_fence(std::memory_order_seq_cst);
-            while (g_inFlightHookCalls.load(std::memory_order_seq_cst) != 0U) {
-                _mm_pause();
-            }
+            WaitForInFlightHooksDrain();
         }
         for (std::uint16_t idx : removedEntries) {
             g_hookEntries[idx] = SlotHookEntry{};
@@ -2344,20 +2418,60 @@ bool SetInstancePolicy(std::uintptr_t instancePtr, std::uint32_t policy) noexcep
         }
     }
     const std::uint32_t idx = g_tagRingCursor.fetch_add(1U, std::memory_order_relaxed) & (kMaxInstanceTags - 1U);
+    const bool wasEmpty = (g_instanceTags[idx].ptr.load(std::memory_order_relaxed) == 0U);
     g_instanceTags[idx].epoch.store(0ULL, std::memory_order_relaxed);
     g_instanceTags[idx].ptr.store(instancePtr, std::memory_order_relaxed);
     g_instanceTags[idx].policy.store(policy, std::memory_order_release);
+    if (wasEmpty) {
+        g_instanceTagCount.fetch_add(1U, std::memory_order_release);
+    }
     return true;
 }
 
 std::uint32_t GetInstancePolicy(std::uintptr_t instancePtr) noexcept {
     if (!instancePtr || instancePtr == g_sInstanceAddr) return kMhwRngInstAuto;
+    if (g_instanceTagCount.load(std::memory_order_acquire) == 0U) return kMhwRngInstAuto;
     for (std::uint32_t i = 0; i < kMaxInstanceTags; ++i) {
         if (g_instanceTags[i].ptr.load(std::memory_order_relaxed) == instancePtr) {
             return g_instanceTags[i].policy.load(std::memory_order_acquire);
         }
     }
     return kMhwRngInstAuto;
+}
+
+void PushThreadFastBypass() noexcept {
+    if (g_tlsFastBypassDepth < 0xFFFFFFFFU) {
+        ++g_tlsFastBypassDepth;
+    }
+}
+
+void PopThreadFastBypass() noexcept {
+    if (g_tlsFastBypassDepth > 0U) {
+        --g_tlsFastBypassDepth;
+    }
+}
+
+std::uint32_t GetThreadFastBypassDepth() noexcept {
+    return g_tlsFastBypassDepth;
+}
+
+std::uint32_t GetInstanceTagCount() noexcept {
+    return g_instanceTagCount.load(std::memory_order_acquire);
+}
+
+void ClearInstanceTagsForTest() noexcept {
+    std::lock_guard<std::mutex> lk(g_instPolicyMx);
+    for (std::uint32_t i = 0; i < kMaxInstanceTags; ++i) {
+        g_instanceTags[i].ptr.store(0U, std::memory_order_relaxed);
+        g_instanceTags[i].epoch.store(0ULL, std::memory_order_relaxed);
+        g_instanceTags[i].policy.store(kMhwRngInstAuto, std::memory_order_relaxed);
+    }
+    g_tagRingCursor.store(0U, std::memory_order_relaxed);
+    g_instanceTagCount.store(0U, std::memory_order_release);
+}
+
+std::uint32_t SumInFlightHookCallsForTest() noexcept {
+    return SumInFlightHookCallsSeqCst();
 }
 
 void SetOrigMtRandomCtorSeed(void* fn) noexcept    { g_origMtCtorSeed   = reinterpret_cast<MtCtorSeedFn>(fn); }
@@ -2434,6 +2548,13 @@ std::uint32_t* __fastcall HookImpl_MtRandomCtorSeed(std::uint32_t* self,
                                                     std::uint32_t seed,
                                                     const MhwRngCallerRegs* regs) {
     if (!self) return nullptr;
+    if (rng::g_tlsFastBypassDepth != 0U) {
+        std::uint32_t* target = (reinterpret_cast<std::uintptr_t>(self) == rng::g_sInstanceAddr)
+                                    ? rng::g_tlsFastPrng
+                                    : self;
+        rng::InitMhwMtRandomWords(target, seed);
+        return self;
+    }
     if (rng::g_engineMode.load(std::memory_order_relaxed) == kMhwRngModeOff) {
         return rng::g_origMtCtorSeed(self, seed);
     }
@@ -2464,6 +2585,14 @@ std::uint32_t* __fastcall HookImpl_MtRandomCtorSeed(std::uint32_t* self,
 std::uint32_t* __fastcall HookImpl_MtRandomCtorDefault(std::uint32_t* self,
                                                        const MhwRngCallerRegs* regs) {
     if (!self) return nullptr;
+    if (rng::g_tlsFastBypassDepth != 0U) {
+        std::uint32_t* target = (reinterpret_cast<std::uintptr_t>(self) == rng::g_sInstanceAddr)
+                                    ? rng::g_tlsFastPrng
+                                    : self;
+        // Exact vanilla MtRandom::ctorDefault multiplier (`0x1105 ^ 0x665926CA == 0x665937CF`)
+        rng::InitMhwMtRandomWords(target, 0x00001105U);
+        return self;
+    }
     if (rng::g_engineMode.load(std::memory_order_relaxed) == kMhwRngModeOff) {
         return rng::g_origMtCtorDef(self);
     }
@@ -2495,6 +2624,13 @@ void __fastcall HookImpl_MtRandomSrand(std::uint32_t* self,
                                        std::uint32_t seed,
                                        const MhwRngCallerRegs* regs) {
     if (!self) return;
+    if (rng::g_tlsFastBypassDepth != 0U) {
+        std::uint32_t* target = (reinterpret_cast<std::uintptr_t>(self) == rng::g_sInstanceAddr)
+                                    ? rng::g_tlsFastPrng
+                                    : self;
+        rng::InitMhwMtRandomWords(target, seed);
+        return;
+    }
     if (rng::g_engineMode.load(std::memory_order_relaxed) == kMhwRngModeOff) {
         rng::g_origMtSrand(self, seed);
         return;
@@ -2527,6 +2663,12 @@ void __fastcall HookImpl_MtRandomSrand(std::uint32_t* self,
 std::uint32_t __fastcall HookImpl_MtRandomNrand(std::uint32_t* self,
                                                 const MhwRngCallerRegs* regs) {
     if (!self) return 0U;
+    if (rng::g_tlsFastBypassDepth != 0U) {
+        std::uint32_t* target = (reinterpret_cast<std::uintptr_t>(self) == rng::g_sInstanceAddr)
+                                    ? rng::g_tlsFastPrng
+                                    : self;
+        return rng::StepMhwXorshift128(target);
+    }
     if (rng::g_engineMode.load(std::memory_order_relaxed) == kMhwRngModeOff) {
         return rng::g_origMtNrand(self);
     }
@@ -2553,6 +2695,15 @@ float* __fastcall HookImpl_MtRandomSphere(std::uint32_t* self,
                                           float* outVec3,
                                           const MhwRngCallerRegs* regs) {
     if (!self || !outVec3) return outVec3;
+    if (rng::g_tlsFastBypassDepth != 0U) {
+        std::uint32_t* target = (reinterpret_cast<std::uintptr_t>(self) == rng::g_sInstanceAddr)
+                                    ? rng::g_tlsFastPrng
+                                    : self;
+        const std::uint32_t u1 = rng::StepMhwXorshift128(target);
+        const std::uint32_t u2 = rng::StepMhwXorshift128(target);
+        rng::ComputeMtRandomSphereOut(u1, u2, outVec3);
+        return outVec3;
+    }
     if (rng::g_engineMode.load(std::memory_order_relaxed) == kMhwRngModeOff) {
         return rng::g_origMtSphere(self, outVec3);
     }
@@ -2590,16 +2741,7 @@ float* __fastcall HookImpl_MtRandomSphere(std::uint32_t* self,
         }
     }
 
-    const float u1f   = static_cast<float>(static_cast<std::int64_t>(static_cast<std::uint64_t>(u1)));
-    const float u2f   = static_cast<float>(static_cast<std::int64_t>(static_cast<std::uint64_t>(u2)));
-    const float z     = (u1f * rng::kFloatInv2Pow32 + u1f * rng::kFloatInv2Pow32) - 1.0f;
-    const float rSq   = 1.0f - z * z;
-    const float rXY   = (rSq > 0.0f) ? std::sqrt(rSq) : 0.0f;
-    const float angle = u2f * rng::kFloatTwoPiOver2P32;
-
-    outVec3[1] = z;
-    outVec3[0] = std::cos(angle) * rXY;
-    outVec3[2] = std::sin(angle) * rXY;
+    rng::ComputeMtRandomSphereOut(u1, u2, outVec3);
     return outVec3;
 }
 
@@ -2902,4 +3044,12 @@ MHW_RNG_API bool MhwRng_SetAutoReseedOnQuest(bool enabled) {
 
 MHW_RNG_API bool MhwRng_IsAutoReseedOnQuestEnabled() {
     return rng::IsAutoReseedOnQuestEnabled();
+}
+
+MHW_RNG_API void MhwRng_PushThreadFastBypass() {
+    rng::PushThreadFastBypass();
+}
+
+MHW_RNG_API void MhwRng_PopThreadFastBypass() {
+    rng::PopThreadFastBypass();
 }

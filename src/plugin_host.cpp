@@ -1321,6 +1321,10 @@ void Init(std::uintptr_t exeBase,
     g_hostApi.IsAutoReseedOnQuestEnabled   = &MhwRng_IsAutoReseedOnQuestEnabled;
     g_hostApi.SetAutoReseedSuppressed      = &Host_SetAutoReseedSuppressed;
     g_hostApi.IsAutoReseedSuppressed       = &Host_IsAutoReseedSuppressed;
+
+    // v3.7 thread-local fast-path bypass extensions
+    g_hostApi.PushThreadFastBypass         = &MhwRng_PushThreadFastBypass;
+    g_hostApi.PopThreadFastBypass          = &MhwRng_PopThreadFastBypass;
 }
 
 void ShutdownAll() {

@@ -1208,3 +1208,396 @@ bool RunSuite_SdkV35(TestEnv& env) {
     return true;
 }
 
+bool RunSuite_SdkV37FastBypass(TestEnv& env) {
+    const auto  base     = env.base;
+    const auto  fnNrand  = env.fnNrand;
+    const auto  fnSphere = env.fnSphere;
+    auto* const sInst    = env.sInst;
+    const MhwRngHostApi* host = MhwRng_GetHostApi();
+    if (!host || host->apiVersion != 3U || host->structSize != sizeof(MhwRngHostApi) ||
+        !host->PushThreadFastBypass || !host->PopThreadFastBypass) {
+        std::printf("FAIL [Test 29 ABI]: invalid v3.7 HostApi version/size/ptrs\n");
+        return false;
+    }
+
+    // (a) Backwards-compatibility guard: truncated v3.6 MhwRngHostApi must fail gracefully
+    MhwRngHostApi legacyHost = *host;
+    legacyHost.structSize = static_cast<std::uint32_t>(
+        offsetof(MhwRngHostApi, IsAutoReseedSuppressed) + sizeof(legacyHost.IsAutoReseedSuppressed));
+    if (MhwRng_HostPushThreadFastBypass(&legacyHost) || MhwRng_HostPopThreadFastBypass(&legacyHost)) {
+        std::printf("FAIL [Test 29 ABI]: v3.6 structSize guard did not reject v3.7 calls\n");
+        return false;
+    }
+
+    constexpr MhwRngPluginId kTestPid = 0x7029U;
+    using TestCtorDefFn     = std::uint32_t*(__fastcall*)(std::uint32_t*);
+    using TestSrandFn       = void(__fastcall*)(std::uint32_t*, std::uint32_t);
+    using TestStdRandDevFn  = std::uint32_t(__cdecl*)();
+    using TestMtHeapInitFn  = void(__fastcall*)(void*, std::uint32_t);
+    using TestMtHeapDrawFn  = std::uint32_t(__fastcall*)(void*);
+    using TestCrtRandFn     = int(__cdecl*)();
+
+    const auto fnCtorSeed = reinterpret_cast<TestCtorSeedFn>(base + mhw::kRvaMtRandomCtorSeed);
+    const auto fnCtorDef  = reinterpret_cast<TestCtorDefFn>(base + mhw::kRvaMtRandomCtorDefault);
+    const auto fnSrand    = reinterpret_cast<TestSrandFn>(base + mhw::kRvaMtRandomSrand);
+    const auto fnRandDev  = reinterpret_cast<TestStdRandDevFn>(base + mhw::kRvaStdRandomDevice);
+    const auto fnMtRange  = reinterpret_cast<TestMtRangeFn>(base + mhw::kRvaMt19937Range);
+    const auto fnMtInit   = reinterpret_cast<TestMtHeapInitFn>(base + mhw::kRvaMt19937HeapInit);
+    const auto fnMtDraw   = reinterpret_cast<TestMtHeapDrawFn>(base + mhw::kRvaMt19937HeapDraw);
+    const auto fnCrtRand  = reinterpret_cast<TestCrtRandFn>(base + mhw::kRvaCrtRand);
+
+    auto refInitWords = [](std::uint32_t dst[4], std::uint32_t seed) {
+        std::uint32_t u = seed ^ 0x665926CAU;
+        if (u == 0U) u = 0x665937CFU;
+        dst[0] = 0x075BCD15U * u;
+        dst[1] = 0x159A55E5U * u;
+        dst[2] = 0x1F123BB5U * u;
+        dst[3] = 0x05491333U * u;
+    };
+    auto refStepWord = [](std::uint32_t s[4]) -> std::uint32_t {
+        std::uint32_t t = (s[0] << 15) ^ s[0];
+        s[0] = s[1]; s[1] = s[2];
+        const std::uint32_t w = s[3]; s[2] = w;
+        t = ((w >> 17) ^ t) >> 4 ^ w ^ t;
+        s[3] = t;
+        return t;
+    };
+
+    // (b) B1-b(1): O(1) QueryInstanceTagInfo fast-exit when g_instanceTagCount == 0
+    {
+        rng::ClearInstanceTagsForTest();
+        if (rng::GetInstanceTagCount() != 0U) {
+            std::printf("FAIL [Test 29 O1Tag]: expected tagCount=0 after clear\n");
+            return false;
+        }
+        alignas(16) std::uint32_t privA[4]{0x11111111U, 0x22222222U, 0x33333333U, 0x44444444U};
+        (void)CallNrandV3Priv(fnNrand, privA);
+        if (rng::GetInstanceTagCount() != 0U ||
+            host->GetInstancePolicy(reinterpret_cast<std::uintptr_t>(privA)) != kMhwRngInstAuto) {
+            std::printf("FAIL [Test 29 O1Tag]: private nrand unexpectedly tagged instance (cnt=%u)\n",
+                        rng::GetInstanceTagCount());
+            return false;
+        }
+
+        // Now set explicit policy -> tagCount becomes 1 and FollowOwnState works identically
+        if (!host->SetInstancePolicy(reinterpret_cast<std::uintptr_t>(privA), kMhwRngInstFollowOwnState) ||
+            rng::GetInstanceTagCount() != 1U ||
+            host->GetInstancePolicy(reinterpret_cast<std::uintptr_t>(privA)) != kMhwRngInstFollowOwnState) {
+            std::printf("FAIL [Test 29 O1Tag]: SetInstancePolicy failed (cnt=%u)\n", rng::GetInstanceTagCount());
+            return false;
+        }
+        std::uint32_t refA[4]{privA[0], privA[1], privA[2], privA[3]};
+        const std::uint32_t gotA = CallNrandV3Priv(fnNrand, privA);
+        const std::uint32_t expA = refStepWord(refA);
+        if (gotA != expA) {
+            std::printf("FAIL [Test 29 O1Tag]: FollowOwnState mismatch (0x%X vs 0x%X)\n", gotA, expA);
+            return false;
+        }
+
+        // TagExplicitlySeededInstance on overridden ctorSeed increments tagCount to 2
+        std::uint32_t ctorRva = 0U;
+        const MhwRngHookHandle hFindCtor = host->RegisterGlobalObserver(
+            kTestPid, 0U, (1U << kMhwRngSrcMtCtorSeed),
+            +[](const MhwRngDrawContext* ctx, void* ud) { *static_cast<std::uint32_t*>(ud) = ctx->callSiteRva; },
+            &ctorRva);
+        alignas(16) std::uint32_t privB[4]{};
+        CallCtorSeedV3Priv(fnCtorSeed, privB, 0x10203040U);
+        host->UnregisterGlobalObserver(kTestPid, hFindCtor);
+        if (ctorRva == 0U || !host->SetCondFixedValue(kTestPid, ctorRva, 0U, 0x55AA1234U)) {
+            std::printf("FAIL [Test 29 O1Tag]: failed to set fixed ctorSeed rule\n");
+            return false;
+        }
+        CallCtorSeedV3Priv(fnCtorSeed, privB, 0x10203040U);
+        host->ClearSlotAllConditions(ctorRva);
+        if (rng::GetInstanceTagCount() != 2U) {
+            std::printf("FAIL [Test 29 O1Tag]: expected tagCount=2 after explicit ctorSeed, got %u\n",
+                        rng::GetInstanceTagCount());
+            return false;
+        }
+        rng::ClearInstanceTagsForTest();
+    }
+
+    // (c) B1-b(2): Sharded g_inFlightShards[64] under 8-thread stress + concurrent observer drain
+    {
+        if (rng::SumInFlightHookCallsForTest() != 0U) {
+            std::printf("FAIL [Test 29 Shards]: non-zero baseline in-flight sum %u\n",
+                        rng::SumInFlightHookCallsForTest());
+            return false;
+        }
+        std::atomic<std::uint64_t> baseObsHits{0ULL};
+        const MhwRngHookHandle hBaseObs = host->RegisterGlobalObserver(
+            kTestPid, 0U, (1U << kMhwRngSrcMtNrandGlobal),
+            +[](const MhwRngDrawContext*, void* ud) {
+                static_cast<std::atomic<std::uint64_t>*>(ud)->fetch_add(1ULL, std::memory_order_relaxed);
+            },
+            &baseObsHits);
+
+        std::atomic<int>  workersReady{0};
+        std::atomic<bool> stopWorkers{false};
+        std::thread workers[8];
+        for (int ti = 0; ti < 8; ++ti) {
+            workers[ti] = std::thread([&]() {
+                workersReady.fetch_add(1, std::memory_order_release);
+                while (!stopWorkers.load(std::memory_order_acquire)) {
+                    (void)CallNoiseWorker(fnNrand, sInst);
+                }
+            });
+        }
+        while (workersReady.load(std::memory_order_acquire) < 8 ||
+               baseObsHits.load(std::memory_order_acquire) < 64ULL) {
+            std::this_thread::yield();
+        }
+        std::atomic<std::uint64_t> churnObsHits{0ULL};
+        for (int iter = 0; iter < 32; ++iter) {
+            const MhwRngHookHandle hTmp = host->RegisterGlobalObserver(
+                kTestPid, 0U, (1U << kMhwRngSrcMtNrandGlobal),
+                +[](const MhwRngDrawContext*, void* ud) {
+                    static_cast<std::atomic<std::uint64_t>*>(ud)->fetch_add(1ULL, std::memory_order_relaxed);
+                },
+                &churnObsHits);
+            std::this_thread::yield();
+            host->UnregisterGlobalObserver(kTestPid, hTmp);
+        }
+        stopWorkers.store(true, std::memory_order_release);
+        for (auto& w : workers) w.join();
+        host->UnregisterGlobalObserver(kTestPid, hBaseObs);
+
+        if (baseObsHits.load() < 64ULL || churnObsHits.load() == 0ULL || rng::SumInFlightHookCallsForTest() != 0U) {
+            std::printf("FAIL [Test 29 Shards]: baseHits=%llu churnHits=%llu residualInFlight=%u\n",
+                        static_cast<unsigned long long>(baseObsHits.load()),
+                        static_cast<unsigned long long>(churnObsHits.load()),
+                        rng::SumInFlightHookCallsForTest());
+            return false;
+        }
+    }
+
+    // (d) B1-a: Nested Push/Pop + underflow safety + src=1..6 bypass (private & global) + src=7..11 STILL observed
+    {
+        // Underflow protection at depth 0
+        if (rng::GetThreadFastBypassDepth() != 0U) {
+            std::printf("FAIL [Test 29 Nest]: initial depth != 0\n");
+            return false;
+        }
+        if (!MhwRng_HostPopThreadFastBypass(host) || rng::GetThreadFastBypassDepth() != 0U) {
+            std::printf("FAIL [Test 29 Nest]: Pop at depth 0 underflowed (%u)\n", rng::GetThreadFastBypassDepth());
+            return false;
+        }
+
+        // Capture deterministic reference for CallNrandSiteA before bypass
+        host->SetMasterSeed(0x0011223344556677ULL, true);
+        const std::uint32_t preDraw0 = CallNrandSiteA(fnNrand, sInst);
+        const std::uint32_t expDraw1 = CallNrandSiteA(fnNrand, sInst);
+        host->SetMasterSeed(0x0011223344556677ULL, true);
+        if (CallNrandSiteA(fnNrand, sInst) != preDraw0) {
+            std::printf("FAIL [Test 29 Pre]: reset mismatch\n");
+            return false;
+        }
+
+        // Install sentinel in global MtRandom::sInstance
+        const std::uint32_t kSentinel[4] = {0xDEADBEEFU, 0x11223344U, 0x55667788U, 0xCAFEBABEU};
+        std::memcpy(sInst, kSentinel, sizeof(kSentinel));
+
+        std::atomic<std::uint32_t> obsBySrc[16]{};
+        const MhwRngHookHandle hAllObs = host->RegisterGlobalObserver(
+            kTestPid, 0U, 0U,
+            +[](const MhwRngDrawContext* ctx, void* ud) {
+                auto* arr = static_cast<std::atomic<std::uint32_t>*>(ud);
+                if (ctx && ctx->sourceKind < 16U) {
+                    arr[ctx->sourceKind].fetch_add(1U, std::memory_order_relaxed);
+                }
+            },
+            obsBySrc);
+
+        // Push twice (nested depth = 2)
+        if (!MhwRng_HostPushThreadFastBypass(host) || rng::GetThreadFastBypassDepth() != 1U ||
+            !MhwRng_HostPushThreadFastBypass(host) || rng::GetThreadFastBypassDepth() != 2U) {
+            host->UnregisterGlobalObserver(kTestPid, hAllObs);
+            std::printf("FAIL [Test 29 Nest]: nested Push depth mismatch\n");
+            return false;
+        }
+
+        // Cross-thread isolation: another thread without Push MUST still fire observer!
+        std::thread otherThread([&]() {
+            (void)CallNoiseWorker(fnNrand, sInst);
+        });
+        otherThread.join();
+        if (obsBySrc[kMhwRngSrcMtNrandGlobal].load() != 1U) {
+            MhwRng_HostPopThreadFastBypass(host);
+            MhwRng_HostPopThreadFastBypass(host);
+            host->UnregisterGlobalObserver(kTestPid, hAllObs);
+            std::printf("FAIL [Test 29 Iso]: fast-bypass leaked across threads (obs=%u)\n",
+                        obsBySrc[kMhwRngSrcMtNrandGlobal].load());
+            return false;
+        }
+        obsBySrc[kMhwRngSrcMtNrandGlobal].store(0U);
+
+        // Pop once -> depth == 1, MUST STILL BE BYPASSED!
+        MhwRng_HostPopThreadFastBypass(host);
+        if (rng::GetThreadFastBypassDepth() != 1U) {
+            MhwRng_HostPopThreadFastBypass(host);
+            host->UnregisterGlobalObserver(kTestPid, hAllObs);
+            std::printf("FAIL [Test 29 Nest]: depth after 1st pop != 1\n");
+            return false;
+        }
+
+        // Private MtRandom (src=2..6): exact vanilla inline execution, ZERO observer hits
+        alignas(16) std::uint32_t priv1[4]{};
+        alignas(16) std::uint32_t ref1[4]{};
+        std::uint32_t* pCtor = fnCtorSeed(priv1, 0x12345678U);
+        refInitWords(ref1, 0x12345678U);
+        if (pCtor != priv1 || std::memcmp(priv1, ref1, sizeof(ref1)) != 0) {
+            MhwRng_HostPopThreadFastBypass(host);
+            host->UnregisterGlobalObserver(kTestPid, hAllObs);
+            std::printf("FAIL [Test 29 Priv]: ctorSeed mismatch\n");
+            return false;
+        }
+
+        alignas(16) std::uint32_t privDef[4]{};
+        alignas(16) std::uint32_t refDef[4]{};
+        std::uint32_t* pDef = fnCtorDef(privDef);
+        refInitWords(refDef, 0x00001105U);
+        if (pDef != privDef || std::memcmp(privDef, refDef, sizeof(refDef)) != 0) {
+            MhwRng_HostPopThreadFastBypass(host);
+            host->UnregisterGlobalObserver(kTestPid, hAllObs);
+            std::printf("FAIL [Test 29 Priv]: ctorDefault mismatch\n");
+            return false;
+        }
+
+        fnSrand(priv1, 0x87654321U);
+        refInitWords(ref1, 0x87654321U);
+        if (std::memcmp(priv1, ref1, sizeof(ref1)) != 0) {
+            MhwRng_HostPopThreadFastBypass(host);
+            host->UnregisterGlobalObserver(kTestPid, hAllObs);
+            std::printf("FAIL [Test 29 Priv]: srand mismatch\n");
+            return false;
+        }
+
+        for (int i = 0; i < 8; ++i) {
+            const std::uint32_t got = fnNrand(priv1);
+            const std::uint32_t exp = refStepWord(ref1);
+            if (got != exp) {
+                MhwRng_HostPopThreadFastBypass(host);
+                host->UnregisterGlobalObserver(kTestPid, hAllObs);
+                std::printf("FAIL [Test 29 Priv]: nrand[%d] mismatch (0x%X vs 0x%X)\n", i, got, exp);
+                return false;
+            }
+        }
+
+        float privVec[3]{};
+        float* pSph = fnSphere(priv1, privVec);
+        (void)refStepWord(ref1);
+        (void)refStepWord(ref1);
+        const float privNormSq = privVec[0] * privVec[0] + privVec[1] * privVec[1] + privVec[2] * privVec[2];
+        if (pSph != privVec || std::fabs(privNormSq - 1.0f) > 1e-3f || std::memcmp(priv1, ref1, sizeof(ref1)) != 0) {
+            MhwRng_HostPopThreadFastBypass(host);
+            host->UnregisterGlobalObserver(kTestPid, hAllObs);
+            std::printf("FAIL [Test 29 Priv]: sphere mismatch (normSq=%.5f)\n", privNormSq);
+            return false;
+        }
+
+        // Global MtRandom::sInstance (src=1,3,4,5,6): redirected to TLS buffer, sInst UNTOUCHED, ZERO observer hits!
+        std::uint32_t gXor = 0U;
+        for (int i = 0; i < 16; ++i) {
+            gXor ^= CallNrandSiteA(fnNrand, sInst);
+        }
+        (void)fnCtorSeed(sInst, 0xAABBCCDDU);
+        (void)fnCtorDef(sInst);
+        fnSrand(sInst, 0x11223344U);
+        float globVec[3]{};
+        (void)fnSphere(sInst, globVec);
+        const float globNormSq = globVec[0] * globVec[0] + globVec[1] * globVec[1] + globVec[2] * globVec[2];
+
+        if (gXor == 0U || std::fabs(globNormSq - 1.0f) > 1e-3f ||
+            std::memcmp(sInst, kSentinel, sizeof(kSentinel)) != 0) {
+            MhwRng_HostPopThreadFastBypass(host);
+            host->UnregisterGlobalObserver(kTestPid, hAllObs);
+            std::printf("FAIL [Test 29 Global]: sInstance mutated or invalid output (gXor=0x%X normSq=%.5f)\n",
+                        gXor, globNormSq);
+            return false;
+        }
+
+        // Verify ZERO observer callbacks fired for src=1..6!
+        for (std::uint32_t s = kMhwRngSrcMtNrandGlobal; s <= kMhwRngSrcMtSphere; ++s) {
+            if (obsBySrc[s].load() != 0U) {
+                MhwRng_HostPopThreadFastBypass(host);
+                host->UnregisterGlobalObserver(kTestPid, hAllObs);
+                std::printf("FAIL [Test 29 BypassObs]: observer fired for src=%u (cnt=%u)\n",
+                            s, obsBySrc[s].load());
+                return false;
+            }
+        }
+
+        // Non-MtRandom sources (src=7..11) MUST STILL fire observers while fast-bypass is active!
+        (void)fnRandDev();
+        (void)CallMtRangeV3(fnMtRange, nullptr, -5.0f, 5.0f);
+        alignas(16) std::vector<std::uint32_t> mtHeapWords(624U, 0U);
+        alignas(16) std::uint8_t mtHeapState[0x20]{};
+        *reinterpret_cast<void**>(mtHeapState + 8) = mtHeapWords.data();
+        fnMtInit(mtHeapState, 0x1234U);
+        (void)fnMtDraw(mtHeapState);
+        (void)fnCrtRand();
+
+        for (std::uint32_t s = kMhwRngSrcStdRandomDevice; s <= kMhwRngSrcCrtRand; ++s) {
+            if (obsBySrc[s].load() != 1U) {
+                MhwRng_HostPopThreadFastBypass(host);
+                host->UnregisterGlobalObserver(kTestPid, hAllObs);
+                std::printf("FAIL [Test 29 Src7_11]: src=%u expected obs=1 while bypassed, got %u\n",
+                            s, obsBySrc[s].load());
+                return false;
+            }
+        }
+
+        // 8-thread parallel TLS fast-bypass stress (private + global sInstance, zero observer hits)
+        std::thread bypassWorkers[8];
+        for (int ti = 0; ti < 8; ++ti) {
+            bypassWorkers[ti] = std::thread([&, ti]() {
+                MhwRng_HostPushThreadFastBypass(host);
+                alignas(16) std::uint32_t localMt[4]{};
+                fnCtorSeed(localMt, static_cast<std::uint32_t>(0x9000 + ti));
+                for (int k = 0; k < 1000; ++k) {
+                    (void)fnNrand(localMt);
+                    (void)fnNrand(sInst);
+                }
+                MhwRng_HostPopThreadFastBypass(host);
+            });
+        }
+        for (auto& bw : bypassWorkers) bw.join();
+        if (std::memcmp(sInst, kSentinel, sizeof(kSentinel)) != 0) {
+            MhwRng_HostPopThreadFastBypass(host);
+            host->UnregisterGlobalObserver(kTestPid, hAllObs);
+            std::printf("FAIL [Test 29 MTBypass]: sInstance mutated under 8-thread fast-bypass!\n");
+            return false;
+        }
+        for (std::uint32_t s = kMhwRngSrcMtNrandGlobal; s <= kMhwRngSrcMtSphere; ++s) {
+            if (obsBySrc[s].load() != 0U) {
+                MhwRng_HostPopThreadFastBypass(host);
+                host->UnregisterGlobalObserver(kTestPid, hAllObs);
+                std::printf("FAIL [Test 29 MTBypass]: observer fired for src=%u during 8T fast-bypass!\n", s);
+                return false;
+            }
+        }
+
+        // Pop final depth -> back to 0; normal MIRA takeover & exact CallNrandSiteA stream MUST resume!
+        MhwRng_HostPopThreadFastBypass(host);
+        MhwRng_HostPopThreadFastBypass(host); // extra pop must clamp at 0
+        if (rng::GetThreadFastBypassDepth() != 0U) {
+            host->UnregisterGlobalObserver(kTestPid, hAllObs);
+            std::printf("FAIL [Test 29 PopFinal]: depth=%u\n", rng::GetThreadFastBypassDepth());
+            return false;
+        }
+
+        const std::uint32_t gotAfterBypass = CallNrandSiteA(fnNrand, sInst);
+        host->UnregisterGlobalObserver(kTestPid, hAllObs);
+        if (gotAfterBypass != expDraw1 || obsBySrc[kMhwRngSrcMtNrandGlobal].load() != 1U ||
+            rng::SumInFlightHookCallsForTest() != 0U) {
+            std::printf("FAIL [Test 29 Resume]: got=0x%X exp=0x%X obs1=%u inFlight=%u\n",
+                        gotAfterBypass, expDraw1, obsBySrc[kMhwRngSrcMtNrandGlobal].load(),
+                        rng::SumInFlightHookCallsForTest());
+            return false;
+        }
+    }
+
+    std::printf("[OK] Test 29: SDK v3.7 O(1) instance tags, 64-shard in-flight drain & TLS fast-bypass (src=1..6 bypassed, sInstance untouched, src=7..11 observed) verified!\n");
+    return true;
+}
+
