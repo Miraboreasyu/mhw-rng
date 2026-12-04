@@ -296,6 +296,59 @@ bool RunSuite_WorldE2E(TestEnv& env) {
                 return false;
             }
             plugin_host::DispatchPluginSubcommand("crit", {"autoreset", "on"}, "autoreset on");
+
+            // Step C2: Verify `MhwWorldApi::SyncBaseline` prevents false `quest_enter` on TAS rewind > 60F
+            *reinterpret_cast<std::int32_t*>(synQuest.data() + mhw1523::kOffQuestInitRemTicks) = 10000;
+            *reinterpret_cast<std::int32_t*>(synQuest.data() + mhw1523::kOffQuestRemTicks)     = 7000; // elapsed = 3000
+            MhwRng_PumpMainThreadTicks();
+            plugin_host::DispatchPluginSubcommand("crit", {"reset"}, "reset");
+            std::memset(mutAtk, 0, sizeof(mutAtk));
+            *reinterpret_cast<float*>(mutAtk + 0x20U) = 200.0f;
+            fnApplyCrit(&critCtx, mutAtk, 0U, 0U, 0U, 0U); // hits=1
+
+            MhwWorldState wsBeforeRewind{};
+            (void)MhwWorld_TryGetState(host, &wsBeforeRewind);
+            worldTopics.clear();
+            // Simulate TAS rewind backwards by 1080 ticks (> 60) + SyncBaseline()
+            *reinterpret_cast<std::int32_t*>(synQuest.data() + mhw1523::kOffQuestRemTicks) = 8080; // elapsed = 1920
+            MhwWorldState wsSynced{};
+            if (!MhwWorld_TrySyncBaseline(host, &wsSynced) ||
+                wsSynced.questElapsedTicks != 1920 ||
+                wsSynced.sessionGen != wsBeforeRewind.sessionGen) {
+                restoreWorldTestMem();
+                MhwRng_HostUnsubscribeEvent(host, kWorldTestId, hWorldSub);
+                std::printf("FAIL [world-sync-baseline]: elapsed=%d gen=%llu/%llu\n",
+                            wsSynced.questElapsedTicks,
+                            static_cast<unsigned long long>(wsSynced.sessionGen),
+                            static_cast<unsigned long long>(wsBeforeRewind.sessionGen));
+                return false;
+            }
+            MhwRng_PumpMainThreadTicks();
+            g_capturedChatLines.clear();
+            plugin_host::DispatchPluginSubcommand("crit", {"status"}, "status");
+            if (hasTopic(kMhwWorldEvQuestEnter) || !checkChatContains("hits=1")) {
+                restoreWorldTestMem();
+                MhwRng_HostUnsubscribeEvent(host, kWorldTestId, hWorldSub);
+                std::printf("FAIL [world-sync-baseline-tick]: unexpected quest_enter or crit wipe after SyncBaseline\n");
+                return false;
+            }
+
+            // Belt-and-suspenders guard: backwards jump > 60F to elapsed >= 60 WITHOUT SyncBaseline
+            // must still NOT wipe `crit` trackers on same quest/stage/player!
+            *reinterpret_cast<std::int32_t*>(synQuest.data() + mhw1523::kOffQuestRemTicks) = 7500; // elapsed = 2500
+            MhwRng_PumpMainThreadTicks();
+            worldTopics.clear();
+            *reinterpret_cast<std::int32_t*>(synQuest.data() + mhw1523::kOffQuestRemTicks) = 8080; // elapsed = 1920
+            MhwRng_PumpMainThreadTicks();
+            g_capturedChatLines.clear();
+            plugin_host::DispatchPluginSubcommand("crit", {"status"}, "status");
+            if (!hasTopic(kMhwWorldEvQuestEnter) || !checkChatContains("hits=1")) {
+                restoreWorldTestMem();
+                MhwRng_HostUnsubscribeEvent(host, kWorldTestId, hWorldSub);
+                std::printf("FAIL [crit-rewind-guard]: expected belt-and-suspenders guard to preserve hits=1\n");
+                return false;
+            }
+
             plugin_host::DispatchPluginSubcommand("crit", {"off"}, "off");
         }
 

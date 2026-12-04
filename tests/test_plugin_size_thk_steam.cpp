@@ -922,6 +922,43 @@ bool RunSuite_PluginThk(TestEnv& env) {
                 return false;
             }
 
+            // RuntimeBlob capture/restore round-trip & validation check
+            if (!MhwThk_HasRuntimeBlobApi(thkSvc.Get())) {
+                std::printf("FAIL [thk-svc]: CaptureRuntimeBlob/RestoreRuntimeBlob tail missing!\n");
+                return false;
+            }
+            const std::uint32_t thkBlobNeed = MhwThk_TryCaptureRuntimeBlob(host, nullptr, 0U);
+            std::vector<std::uint8_t> thkBlob(thkBlobNeed);
+            if (thkBlobNeed == 0U ||
+                MhwThk_TryCaptureRuntimeBlob(host, thkBlob.data(), thkBlobNeed - 1U) != 0U ||
+                MhwThk_TryCaptureRuntimeBlob(host, thkBlob.data(), thkBlobNeed) != thkBlobNeed) {
+                std::printf("FAIL [thk-svc]: CaptureRuntimeBlob probe/write failed (need=%u)\n", thkBlobNeed);
+                return false;
+            }
+            if (runThkNode(true, 0, 0, -1, 1, node12) != 2 ||
+                runThkNode(true, 0, 0, -1, 1, node12) != 1 ||
+                thkSvc->GetTotalDecisions() != 5ULL) {
+                std::printf("FAIL [thk-svc]: post-capture THK advance failed!\n");
+                return false;
+            }
+            std::vector<std::uint8_t> badThkBlob = thkBlob;
+            badThkBlob[0] ^= 0xFFU;
+            if (MhwThk_TryRestoreRuntimeBlob(host, badThkBlob.data(), thkBlobNeed) ||
+                MhwThk_TryRestoreRuntimeBlob(host, thkBlob.data(), thkBlobNeed - 1U) ||
+                thkSvc->GetTotalDecisions() != 5ULL) {
+                std::printf("FAIL [thk-svc]: invalid RuntimeBlob was not rejected cleanly!\n");
+                return false;
+            }
+            if (!MhwThk_TryRestoreRuntimeBlob(host, thkBlob.data(), thkBlobNeed) ||
+                thkSvc->GetTotalDecisions() != 3ULL ||
+                runThkNode(true, 0, 0, -1, 1, node12) != 2 ||
+                runThkNode(true, 0, 0, -1, 1, node12) != 1 ||
+                thkSvc->GetTotalDecisions() != 5ULL) {
+                std::printf("FAIL [thk-svc]: RestoreRuntimeBlob round-trip mismatch (dec=%llu)\n",
+                            static_cast<unsigned long long>(thkSvc->GetTotalDecisions()));
+                return false;
+            }
+
             // Error isolation: malformed custom cmd must fail without mutating active state!
             if (thkSvc->ApplyConfig("bad_preset", "rule mon=91 bad_key=1 -> 55:172\n", nullptr, nullptr,
                                     errBuf, sizeof(errBuf)) || errBuf[0] == '\0') {

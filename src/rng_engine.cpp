@@ -1458,15 +1458,27 @@ MhwRngHookHandle MakeHookHandle(std::uint32_t slotIdx) noexcept {
 #pragma pack(push, 1)
 struct StateBlobHeader {
     std::uint32_t magic;        // 'MRSS' = 0x5353524DU
-    std::uint32_t version;      // 1U
+    std::uint32_t version;      // 2U (restore also accepts 1U)
     std::uint64_t masterSeed;
     std::uint64_t epoch;
     std::uint32_t slotCount;
     std::uint32_t payloadCrc32;
 };
+struct StateBlobV2TagHeader {
+    std::uint32_t tagCount;
+    std::uint32_t tagRingCursor;
+};
+struct StateBlobTagRecord {
+    std::uint64_t ptr;
+    std::uint64_t epoch;
+    std::uint32_t policy;
+};
 #pragma pack(pop)
-constexpr std::uint32_t kStateBlobMagic   = 0x5353524DU;
-constexpr std::uint32_t kStateBlobVersion = 1U;
+static_assert(sizeof(StateBlobV2TagHeader) == 8, "StateBlobV2TagHeader size mismatch");
+static_assert(sizeof(StateBlobTagRecord) == 20, "StateBlobTagRecord size mismatch");
+constexpr std::uint32_t kStateBlobMagic     = 0x5353524DU;
+constexpr std::uint32_t kStateBlobVersionV1 = 1U;
+constexpr std::uint32_t kStateBlobVersion   = 2U;
 
 bool RestoreSingleSlotStateInternal(const MhwRngSlotState& st, std::uint64_t targetEpoch) noexcept {
     const std::uint32_t norm = NormalizeUserSiteAddress(st.callSiteRva);
@@ -2307,9 +2319,11 @@ bool RestoreSlotState(const MhwRngSlotState* state) noexcept {
 }
 
 std::uint32_t CaptureStateBlob(void* outBuf, std::uint32_t bufCap) noexcept {
-    std::vector<MhwRngSlotState> states;
-    std::uint64_t capSeed  = 0ULL;
-    std::uint64_t capEpoch = 0ULL;
+    std::vector<MhwRngSlotState>    states;
+    std::vector<StateBlobTagRecord> tags;
+    std::uint64_t capSeed          = 0ULL;
+    std::uint64_t capEpoch         = 0ULL;
+    std::uint32_t capTagRingCursor = 0U;
     {
         std::lock_guard<std::mutex> tlk(g_slotTableMutMx);
         capSeed  = g_masterSeed.load(std::memory_order_acquire);
@@ -2334,9 +2348,28 @@ std::uint32_t CaptureStateBlob(void* outBuf, std::uint32_t bufCap) noexcept {
             }
             states.push_back(st);
         }
+        {
+            std::lock_guard<std::mutex> ilk(g_instPolicyMx);
+            capTagRingCursor = g_tagRingCursor.load(std::memory_order_acquire);
+            const std::uint32_t approxTags = g_instanceTagCount.load(std::memory_order_relaxed);
+            if (approxTags > 0U) {
+                tags.reserve(approxTags);
+                for (std::uint32_t i = 0; i < kMaxInstanceTags; ++i) {
+                    const std::uintptr_t p = g_instanceTags[i].ptr.load(std::memory_order_relaxed);
+                    if (p == 0U) continue;
+                    StateBlobTagRecord rec{};
+                    rec.ptr    = static_cast<std::uint64_t>(p);
+                    rec.epoch  = g_instanceTags[i].epoch.load(std::memory_order_acquire);
+                    rec.policy = g_instanceTags[i].policy.load(std::memory_order_acquire);
+                    tags.push_back(rec);
+                }
+            }
+        }
     }
 
-    const std::size_t payloadBytes = states.size() * sizeof(MhwRngSlotState);
+    const std::size_t slotBytes    = states.size() * sizeof(MhwRngSlotState);
+    const std::size_t tagBytes     = sizeof(StateBlobV2TagHeader) + tags.size() * sizeof(StateBlobTagRecord);
+    const std::size_t payloadBytes = slotBytes + tagBytes;
     const auto needed = static_cast<std::uint32_t>(sizeof(StateBlobHeader) + payloadBytes);
     if (!outBuf || bufCap == 0U) {
         return needed;
@@ -2345,19 +2378,27 @@ std::uint32_t CaptureStateBlob(void* outBuf, std::uint32_t bufCap) noexcept {
         return 0U;
     }
 
+    auto* dst     = static_cast<std::uint8_t*>(outBuf);
+    auto* payload = dst + sizeof(StateBlobHeader);
+    if (slotBytes > 0U) {
+        std::memcpy(payload, states.data(), slotBytes);
+    }
+    StateBlobV2TagHeader tagHdr{};
+    tagHdr.tagCount      = static_cast<std::uint32_t>(tags.size());
+    tagHdr.tagRingCursor = capTagRingCursor;
+    std::memcpy(payload + slotBytes, &tagHdr, sizeof(tagHdr));
+    if (!tags.empty()) {
+        std::memcpy(payload + slotBytes + sizeof(tagHdr), tags.data(), tags.size() * sizeof(StateBlobTagRecord));
+    }
+
     StateBlobHeader hdr{};
     hdr.magic        = kStateBlobMagic;
     hdr.version      = kStateBlobVersion;
     hdr.masterSeed   = capSeed;
     hdr.epoch        = capEpoch;
     hdr.slotCount    = static_cast<std::uint32_t>(states.size());
-    hdr.payloadCrc32 = payloadBytes > 0U ? Crc32Compute(states.data(), payloadBytes) : 0U;
-
-    auto* dst = static_cast<std::uint8_t*>(outBuf);
+    hdr.payloadCrc32 = payloadBytes > 0U ? Crc32Compute(payload, payloadBytes) : 0U;
     std::memcpy(dst, &hdr, sizeof(hdr));
-    if (payloadBytes > 0U) {
-        std::memcpy(dst + sizeof(hdr), states.data(), payloadBytes);
-    }
     return needed;
 }
 
@@ -2365,14 +2406,43 @@ bool RestoreStateBlob(const void* buf, std::uint32_t bufSize) noexcept {
     if (!buf || bufSize < sizeof(StateBlobHeader)) return false;
     StateBlobHeader hdr{};
     std::memcpy(&hdr, buf, sizeof(hdr));
-    if (hdr.magic != kStateBlobMagic || hdr.version != kStateBlobVersion || hdr.slotCount > kSlotTableSize) {
+    if (hdr.magic != kStateBlobMagic ||
+        (hdr.version != kStateBlobVersionV1 && hdr.version != kStateBlobVersion) ||
+        hdr.slotCount > kSlotTableSize) {
         return false;
     }
-    const std::size_t payloadBytes = static_cast<std::size_t>(hdr.slotCount) * sizeof(MhwRngSlotState);
-    if (bufSize < sizeof(StateBlobHeader) + payloadBytes) {
+    const std::size_t slotBytes = static_cast<std::size_t>(hdr.slotCount) * sizeof(MhwRngSlotState);
+    if (bufSize < sizeof(StateBlobHeader) + slotBytes) {
         return false;
     }
     const auto* payload = static_cast<const std::uint8_t*>(buf) + sizeof(StateBlobHeader);
+
+    StateBlobV2TagHeader tagHdr{};
+    std::size_t payloadBytes = slotBytes;
+    if (hdr.version == kStateBlobVersion) {
+        if (bufSize < sizeof(StateBlobHeader) + slotBytes + sizeof(StateBlobV2TagHeader)) {
+            return false;
+        }
+        std::memcpy(&tagHdr, payload + slotBytes, sizeof(tagHdr));
+        if (tagHdr.tagCount > kMaxInstanceTags) {
+            return false;
+        }
+        const std::size_t tagBytes = sizeof(StateBlobV2TagHeader) +
+                                     static_cast<std::size_t>(tagHdr.tagCount) * sizeof(StateBlobTagRecord);
+        payloadBytes = slotBytes + tagBytes;
+        if (bufSize < sizeof(StateBlobHeader) + payloadBytes) {
+            return false;
+        }
+        const auto* tagBase = payload + slotBytes + sizeof(StateBlobV2TagHeader);
+        for (std::uint32_t i = 0; i < tagHdr.tagCount; ++i) {
+            StateBlobTagRecord rec{};
+            std::memcpy(&rec, tagBase + static_cast<std::size_t>(i) * sizeof(StateBlobTagRecord), sizeof(rec));
+            if (rec.ptr == 0ULL || rec.policy > kMhwRngInstForceSlotControl) {
+                return false;
+            }
+        }
+    }
+
     const std::uint32_t crc = payloadBytes > 0U ? Crc32Compute(payload, payloadBytes) : 0U;
     if (crc != hdr.payloadCrc32) {
         return false;
@@ -2400,6 +2470,25 @@ bool RestoreStateBlob(const void* buf, std::uint32_t bufSize) noexcept {
     const auto* recs = reinterpret_cast<const MhwRngSlotState*>(payload);
     for (std::uint32_t i = 0; i < hdr.slotCount; ++i) {
         RestoreSingleSlotStateInternal(recs[i], hdr.epoch);
+    }
+
+    if (hdr.version == kStateBlobVersion) {
+        std::lock_guard<std::mutex> ilk(g_instPolicyMx);
+        const auto* tagBase = payload + slotBytes + sizeof(StateBlobV2TagHeader);
+        for (std::uint32_t i = 0; i < tagHdr.tagCount; ++i) {
+            StateBlobTagRecord rec{};
+            std::memcpy(&rec, tagBase + static_cast<std::size_t>(i) * sizeof(StateBlobTagRecord), sizeof(rec));
+            g_instanceTags[i].ptr.store(static_cast<std::uintptr_t>(rec.ptr), std::memory_order_relaxed);
+            g_instanceTags[i].epoch.store(rec.epoch, std::memory_order_relaxed);
+            g_instanceTags[i].policy.store(rec.policy, std::memory_order_relaxed);
+        }
+        for (std::uint32_t i = tagHdr.tagCount; i < kMaxInstanceTags; ++i) {
+            g_instanceTags[i].ptr.store(0U, std::memory_order_relaxed);
+            g_instanceTags[i].epoch.store(0ULL, std::memory_order_relaxed);
+            g_instanceTags[i].policy.store(kMhwRngInstAuto, std::memory_order_relaxed);
+        }
+        g_tagRingCursor.store(tagHdr.tagRingCursor, std::memory_order_relaxed);
+        g_instanceTagCount.store(tagHdr.tagCount, std::memory_order_release);
     }
 
     EmitLifecycleEvent(kMhwRngEventStateRestored, prevEpoch);

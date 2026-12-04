@@ -665,6 +665,57 @@ bool RunSuite_PluginCrit(TestEnv& env) {
                 return false;
             }
 
+            // RuntimeBlob capture/restore round-trip & validation check
+            if (!MhwCrit_HasRuntimeBlobApi(critSvc.Get())) {
+                restoreCritTestMem();
+                std::printf("FAIL [crit-svc]: CaptureRuntimeBlob/RestoreRuntimeBlob tail missing!\n");
+                return false;
+            }
+            const std::uint32_t critBlobNeed = MhwCrit_TryCaptureRuntimeBlob(host, nullptr, 0U);
+            std::vector<std::uint8_t> critBlob(critBlobNeed);
+            if (critBlobNeed == 0U ||
+                MhwCrit_TryCaptureRuntimeBlob(host, critBlob.data(), critBlobNeed - 1U) != 0U ||
+                MhwCrit_TryCaptureRuntimeBlob(host, critBlob.data(), critBlobNeed) != critBlobNeed) {
+                restoreCritTestMem();
+                std::printf("FAIL [crit-svc]: CaptureRuntimeBlob probe/write failed (need=%u)\n", critBlobNeed);
+                return false;
+            }
+            std::int8_t postCapRes[2]{};
+            for (int i = 0; i < 2; ++i) {
+                runHit(&ctxLocal, 50.0f, 0U, postCapRes[i], mv);
+            }
+            if (postCapRes[0] != 1 || postCapRes[1] != 0 || critSvc->GetTotalHits() != 6ULL) {
+                restoreCritTestMem();
+                std::printf("FAIL [crit-svc]: post-capture crit advance mismatch (got %d,%d hits=%llu)!\n",
+                            postCapRes[0], postCapRes[1], static_cast<unsigned long long>(critSvc->GetTotalHits()));
+                return false;
+            }
+            std::vector<std::uint8_t> badCritBlob = critBlob;
+            badCritBlob[0] ^= 0xFFU;
+            if (MhwCrit_TryRestoreRuntimeBlob(host, badCritBlob.data(), critBlobNeed) ||
+                MhwCrit_TryRestoreRuntimeBlob(host, critBlob.data(), critBlobNeed - 1U) ||
+                critSvc->GetTotalHits() != 6ULL) {
+                restoreCritTestMem();
+                std::printf("FAIL [crit-svc]: invalid RuntimeBlob was not rejected cleanly!\n");
+                return false;
+            }
+            if (!MhwCrit_TryRestoreRuntimeBlob(host, critBlob.data(), critBlobNeed) ||
+                critSvc->GetTotalHits() != 4ULL) {
+                restoreCritTestMem();
+                std::printf("FAIL [crit-svc]: RestoreRuntimeBlob failed (hits=%llu)\n",
+                            static_cast<unsigned long long>(critSvc->GetTotalHits()));
+                return false;
+            }
+            for (int i = 0; i < 2; ++i) {
+                runHit(&ctxLocal, 50.0f, 0U, res, mv);
+                if (res != postCapRes[i]) {
+                    restoreCritTestMem();
+                    std::printf("FAIL [crit-svc]: restored crit stream diverged at +%d (got %d exp %d)\n",
+                                i, res, postCapRes[i]);
+                    return false;
+                }
+            }
+
             // Error isolation: invalid rate & invalid modes must fail without mutating active ("seq 10-1", "auto")
             if (critSvc->ApplyConfig("random", "200", errBuf, sizeof(errBuf)) || errBuf[0] == '\0' ||
                 critSvc->ApplyConfig("bogus_mode", "auto", errBuf, sizeof(errBuf)) || errBuf[0] == '\0' ||

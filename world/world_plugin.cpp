@@ -233,6 +233,26 @@ bool __fastcall World_FormatWorldSummary(char* outBuf, std::size_t bufCap, bool 
     return true;
 }
 
+bool __fastcall World_SyncBaseline(MhwWorldState* outState) {
+    if (g_shuttingDown.load(std::memory_order_acquire) || !g_host || !g_host->exeBase) return false;
+    mhw1523::WorldStateSnapshot snap{};
+    mhw1523::ReadWorldStateSEH(g_host->exeBase, snap);
+    MhwWorldState curr = SnapshotToWorldState(snap);
+
+    {
+        std::lock_guard<std::mutex> lk(g_stateMx);
+        g_hasBaseline        = true;
+        curr.sessionGen      = g_sessionGen;
+        curr.tickCount       = g_tickCount;
+        g_state              = curr;
+        g_lastQuestPlayerPtr = curr.inQuest ? curr.localPlayerPtr : 0ULL;
+    }
+    if (outState) {
+        *outState = curr;
+    }
+    return true;
+}
+
 const MhwWorldApi g_worldApi = {
     kMhwWorldServiceVersion,
     static_cast<std::uint32_t>(sizeof(MhwWorldApi)),
@@ -241,7 +261,8 @@ const MhwWorldApi g_worldApi = {
     &World_GetSessionGen,
     &World_DisplayPopupAsync,
     &World_GetGuidingLandsLevel,
-    &World_FormatWorldSummary
+    &World_FormatWorldSummary,
+    &World_SyncBaseline
 };
 
 // ============================================================================

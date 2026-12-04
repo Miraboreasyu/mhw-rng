@@ -431,6 +431,68 @@ bool RunSuite_SdkV3Core(TestEnv& env) {
                 return false;
             }
 
+            // StateBlob v2 instance-tag & ring-cursor capture/restore + v1 backward-compat check
+            {
+                constexpr std::uintptr_t kInstA = 0x11110000ULL;
+                constexpr std::uintptr_t kInstB = 0x22220000ULL;
+                constexpr std::uintptr_t kInstC = 0x33330000ULL;
+                rng::ClearInstanceTagsForTest();
+                host->SetInstancePolicy(kInstA, kMhwRngInstForceSlotControl);
+                host->SetInstancePolicy(kInstB, kMhwRngInstFollowOwnState);
+                const std::uint32_t savedTagCount = rng::GetInstanceTagCount();
+
+                const std::uint32_t v2Need = host->CaptureStateBlob(nullptr, 0U);
+                std::vector<std::uint8_t> v2Blob(v2Need);
+                const std::uint32_t v2Got = host->CaptureStateBlob(v2Blob.data(), v2Need);
+                std::uint32_t v2Ver = 0U;
+                if (v2Got >= 8U) std::memcpy(&v2Ver, v2Blob.data() + 4U, sizeof(v2Ver));
+                if (v2Need == 0U || v2Got != v2Need || v2Ver != 2U) {
+                    std::printf("FAIL [V3-5b]: CaptureStateBlob v2 invalid (got=%u need=%u ver=%u)\n",
+                                v2Got, v2Need, v2Ver);
+                    return false;
+                }
+
+                // Mutate & churn >512 tags to trigger ring-cursor wrap & stale-tag insertion
+                host->SetInstancePolicy(kInstA, kMhwRngInstAuto);
+                host->SetInstancePolicy(kInstC, kMhwRngInstFollowOwnState);
+                for (std::uint32_t c = 0; c < 600U; ++c) {
+                    host->SetInstancePolicy(0x40000000ULL + static_cast<std::uintptr_t>(c) * 16U,
+                                            kMhwRngInstAuto);
+                }
+
+                if (!host->RestoreStateBlob(v2Blob.data(), v2Got) ||
+                    host->GetInstancePolicy(kInstA) != kMhwRngInstForceSlotControl ||
+                    host->GetInstancePolicy(kInstB) != kMhwRngInstFollowOwnState ||
+                    host->GetInstancePolicy(kInstC) != kMhwRngInstAuto ||
+                    rng::GetInstanceTagCount() != savedTagCount) {
+                    std::printf("FAIL [V3-5b]: StateBlob v2 failed to restore instance tags/count!\n");
+                    return false;
+                }
+
+                // v1 backward-compat: synthetic 32-byte v1 header with 0 slots must still restore seed/epoch
+                struct FakeV1Header {
+                    std::uint32_t magic;
+                    std::uint32_t version;
+                    std::uint64_t masterSeed;
+                    std::uint64_t epoch;
+                    std::uint32_t slotCount;
+                    std::uint32_t payloadCrc32;
+                } v1Hdr{0x5353524DU, 1U, 0xCAFEBABE12345678ULL, 77ULL, 0U, 0U};
+                if (!host->RestoreStateBlob(&v1Hdr, sizeof(v1Hdr)) ||
+                    host->GetMasterSeed() != 0xCAFEBABE12345678ULL ||
+                    host->GetEpoch() != 77ULL ||
+                    host->GetInstancePolicy(kInstA) != kMhwRngInstForceSlotControl) {
+                    std::printf("FAIL [V3-5b]: StateBlob v1 backward-compat restore failed!\n");
+                    return false;
+                }
+                // Restore v2 snapshot and clear test policies so subsequent checks see clean state
+                if (!host->RestoreStateBlob(v2Blob.data(), v2Got)) {
+                    std::printf("FAIL [V3-5b]: StateBlob v2 re-restore failed!\n");
+                    return false;
+                }
+                rng::ClearInstanceTagsForTest();
+            }
+
             // Single-slot cursor/state restore check
             for (int i = 0; i < 10; ++i) (void)CallNrandSiteB(fnNrand, sInst);
             std::uint32_t siteBRva = 0U;
