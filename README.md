@@ -37,12 +37,12 @@ flowchart LR
     PlugCustom["Custom Plugins"]
 
     Game -->|"5-byte E9 Detour + Chaining"| Kernel
-    Kernel <-->|"SDK v3.5 C ABI (Tick / Events / Service Leases)"| World
-    Kernel <-->|"SDK v3.5 C ABI"| PlugSize
-    Kernel <-->|"SDK v3.5 C ABI"| PlugEnd
-    Kernel <-->|"SDK v3.5 C ABI"| PlugThk
-    Kernel <-->|"SDK v3.0 Direct C ABI"| PlugSteam
-    Kernel <-->|"SDK v3.5 + 0x1F51380 Crit Hook"| PlugCrit
+    Kernel <-->|"SDK v3.7 C ABI (Tick / Events / Services)"| World
+    Kernel <-->|"SDK v3.7 C ABI"| PlugSize
+    Kernel <-->|"SDK v3.7 C ABI"| PlugEnd
+    Kernel <-->|"SDK v3.7 C ABI + mhw.thk"| PlugThk
+    Kernel <-->|"SDK v3.0..v3.7 Direct C ABI"| PlugSteam
+    Kernel <-->|"SDK v3.7 + 0x1F51380 + mhw.crit"| PlugCrit
     Kernel <-->|"Fallback Meta + Stats"| PlugInsp
     Kernel <-->|"mhw_rng_api.h + Companion Headers"| PlugCustom
     World -.->|"mhw.world / mhw.world.*"| PlugSize
@@ -56,25 +56,28 @@ flowchart LR
 1. **全量伪随机数入口拦截与上下文快照**
    - 拦截游戏 `.text` 段全部 10 处底层随机数入口：`MtRandom`（`nrand`、`ctor(seed)`、`ctor_default`、`srand`、`randUnitSphere`）、`mt19937`（`envelope_range`、`heap_init`、`heap_draw`）、`std::_Random_device` 与 `CRT_rand`。
    - 入口经 MASM x64 跳板捕获调用方的 8 个非易失通用寄存器（`RBX/RBP/RSI/RDI/R12..R15`）、栈返回地址槽与原始函数入参（如 `seed`、`minVal`/`maxVal`），供上层插件在不修改游戏代码的情况下识别当前怪物、物种、THK 节点或蒸汽机控制块。
-   - Phase 1 预保留连续 **64 KB（`16 × 4 KB`）** 严格 W^X（`PAGE_EXECUTE_READ`）跳板池：第 0 页用于 10 处核心 RNG 钩子，第 1..15 页供 Phase 2 的 `sChat::DispatchChatEntry`、`sChat::move` 及可选 `D3DPresent` 使用；内置跨 Mod `E9` 跳转串联与 Phase 3（`+1.5s` / `+4.0s`）未串联覆盖自愈。
+   - Phase 1 预保留连续 **64 KB（`16 × 4 KB`）** 严格 W^X（`PAGE_EXECUTE_READ`）跳板池：第 0 页用于 10 处核心 RNG 钩子，第 1..15 页供 Phase 2 的 `sChat::DispatchChatEntry`、`sChat::move`、`sKeyboard::move`、`uMhGUI::moveAfter` 及可选 `D3DPresent` 使用；内置跨 Mod `E9` 跳转串联与 Phase 3（`+1.5s` / `+4.0s`）未串联覆盖自愈。
 
-2. **按 `(CondID, CallSiteRVA)` 隔离的 16,384 复合条件槽**
+2. **按 `(CondID, CallSiteRVA)` 隔离的 16,384 复合条件槽与 v3.7 零争用热路径**
    - 每个调用点可按条件编号 `CondID` 拆分为互不干扰的独立随机流（支持 Tombstone 槽位回收），同一场战斗中的不同怪物或不同条件彼此独立。
    - 支持五种槽模式：`MasterDerived`（按总种子、RVA 与条件号派生）、`CustomSeed`（独立 64 位种子）、`FixedValue`（固定原始 `uint32_t`）、`Sequence`（按序输出数组，支持 `Loop` / `HoldLast` / `FallbackDerived`，`> 8` 项动态分配可回收堆缓冲）与 `Bypass`（原版直通）。
+   - **v3.7 性能与隔离增强**：新增 64 分片在途调用追踪（`g_inFlightShards[64]`，按缓存行对齐消除多核 Dekker 争用）、`O(1)` 私有实例标签短路（`g_instanceTagCount`）以及可嵌套的线程局部快速旁路（`PushThreadFastBypass` / `PopThreadFastBypass`，仅旁路 `MtRandom` 家族 `src=1..6` 且保护全局 `sInstance` 不被改写，`src=7..11` 仍保持拦截）。
 
-3. **四态全局引擎切换与存档种子保护**
+3. **四态全局引擎切换、存档种子保护与进图自动换种（v3.6）**
    - `selective`（Selective，默认推荐）：按需接管模式，仅对配置了槽规则或挂载了插件钩子的点位生效；其余未触碰的游戏调用点及存档持久化种子 100% 走原版 RNG。
    - `on`（Takeover）：全局确定性接管模式，所有玩法调用点按总种子派生；配合 `ProtectSaveSeeds = true`（默认开启）时自动保护猫饭/炼金/鉴定/赤龙觉醒等 31 处存档持久化种子推进器免被改写。
    - `observe`（ObserveOnly）：仅观测模式，全部抽取走原版实现并保持原版结果不变，同时继续维持计数器并触发带 `kMhwRngHookObserveOnly` 的只读观测回调。
    - `off`（Off）：关闭接管，直接跳转原版函数。
+   - **熵种子与每任务自动重抽（v3.6）**：内置 OS CSPRNG 懒加载熵种子生成器（`MasterSeed = random` / `$rng seed random`），可选开启每任务自动重抽（`AutoReseedOnQuest` / `$rng seed auto on|off`），并由宿主按插件 `selfId` 追踪确定性重播种子锁（`SetAutoReseedSuppressed`，卸载/热重载自动解锁）。
 
-4. **`O(1)` 轮次重置与全表二进制快照**
+4. **`O(1)` 轮次重置与确定性 `StateBlob` 二进制快照（v3.7 升级）**
    - `$rng reset` 通过递增全局 `Epoch` 以 `O(1)` 复杂度重置所有派生流并清零本轮统计。
-   - `$rng save [name]` / `$rng restore [name]` / `$rng saves` 支持保存与恢复带 `'MRSS'` 魔数与 CRC32 校验的完整内存 RNG 状态快照。
+   - `$rng save [name]` / `$rng restore [name]` / `$rng saves` 及 `CaptureStateBlob` / `RestoreStateBlob`（v2 格式，向后兼容 v1）支持保存与恢复带 `'MRSS'` 魔数与 CRC32 校验的完整内存 RNG 状态快照（含全部活跃槽位及私有实例标签表），并与伴生服务 `mhw.world` `SyncBaseline`、`mhw.thk` / `mhw.crit` `CaptureRuntimeBlob`/`RestoreRuntimeBlob` 协同支持 TAS 回退还原。
 
-5. **插件介入流水线与游戏内终端**
-   - 支持 Push 模式条件切换（`SetActiveCondition`）、同 RVA 最多 8 个回调按 `priority` 排序的 Pre/Post Hook 链、`FilterVanilla` 原版结果后置过滤/钳位、`FilterSlot` 条件组、全局通配观测器、`sChat::move` 主线程异步聊天队列、内核生命周期事件广播，以及标准化的 `SelectText` / `Register*I18n` 多语言表与 `RegisterSubcommandCompleter` 多级补全。
+5. **插件介入流水线、游戏内终端与画面/音频自适应适配**
+   - 支持 Push 模式条件切换（`SetActiveCondition`）、同 RVA 最多 8 个回调按 `priority` 排序的 Pre/Post Hook 链、`FilterVanilla` 原版结果后置过滤/钳位、`FilterSlot` 条件组、全局通配观测器、`sChat::move` 主线程异步聊天队列、内核生命周期事件广播、`[a-z_]` 插件短名规范校验与冲突自动后缀，以及标准化的 `SelectText` / `Register*I18n` 多语言表与 `RegisterSubcommandCompleter` 多级补全。
    - 内置游戏内 D3D11/D3D12（SDR / HDR10 / scRGB）**命令行终端叠加层**（默认快捷键 `` ` `` / `~`）：支持 UTF-8 `libreadline` 行编辑、完整中文 / CJK 输入法组字与内联候选条显示、历史记录与 `Ctrl+R` 反向搜索、多级动态 `Tab` 补全、鼠标拖拽/双击选词/三击选行与剪贴板复制；默认关闭原版聊天框回显（可通过 `$rng chat on|off` 切换）以免刷屏。
+   - 内置辅助会话同步、叠加层后处理、WASAPI 音频后处理管线（支持 Float32/Int16 零扰动空闲直通）与 `uMhGUI::moveAfter` 超宽屏 HUD 布局自适应挂钩。
 
 ---
 
@@ -84,19 +87,19 @@ flowchart LR
 
 | 插件 | 模块产物 | 挂钩点位 (RVA) | 核心功能与典型指令 | 独立仓库与文档 |
 | :--- | :--- | :--- | :--- | :--- |
-| **`size`** | `rng_size.dll` | `0x169BA15` | 支持冰原全 71 种大型怪物按 `MonsterID` 条件控制大小金；采用安全开区间 `[0x00000001U, 0xFFFFFF00U]` 避开零权重非法行，并可读取实时 `cSizeTable` 反算指定百分比（如 `$rng size furious_rajang min`、`$rng size rajang* exact 116`） | [mhw-rng-size](https://github.com/Miraboreasyu/mhw-rng-size) \| [技术文档](plugins/size/README.md) |
-| **`endemic`** | `rng_endemic.dll` | `0x166CFE1` / `0x0672FBC` / `0x1669CB6` / `0x1A4ACED` / `0x0271F25` / `0x166D12E` / `0x1A44FCC` | 覆盖环境生物地图刷新与捕获抽签，通过调用栈过滤共享随机函数，支持小金/普通/大金档位、按 `ecXXX_YY` 物种分流以及实时查 `rAnimalSize` 反算倍率或厘米数；另含稀有环境生物/大型个体鱼/地区稀有毛吉纯 RNG 必刷或屏蔽（遵守原版天气/时段/聚魔等级），支持游戏内简中名/英文别名选物种（如 `$rng endemic max`、`$rng endemic ec059_02 exact 25.5cm`、`$rng endemic rare 月羽天母 on`） | [mhw-rng-endemic](https://github.com/Miraboreasyu/mhw-rng-endemic) \| [技术文档](plugins/endemic/README.md) |
-| **`thk`** | `rng_thk.dll` + `thk_presets\*.txt` | `0x1339C8C` | 通用 THK 随机节点探测、按怪物实例的决策与出招计数、计数门控、概率组合分枝、有序序列与热重读 `.txt` 预设；内置黑龙一阶段二足+四足全距离预设（怒前 `f=0` 与怒后 `f=4`，`$rng fatalis on` / `$rng thk probe on 91`） | [mhw-rng-thk](https://github.com/Miraboreasyu/mhw-rng-thk) \| [技术文档](plugins/thk/README.md) \| [预设语法指南](plugins/thk/PRESET_GUIDE.md) |
+| **`size`** | `rng_size.dll`（`2.3.0`） | `0x169BA15` | 支持冰原全 71 种大型怪物按 `MonsterID` 条件控制大小金；采用安全开区间 `[0x00000001U, 0xFFFFFF00U]` 避开零权重非法行，并可读取实时 `cSizeTable` 反算指定百分比（如 `$rng size furious_rajang min`、`$rng size rajang* exact 116`） | [mhw-rng-size](https://github.com/Miraboreasyu/mhw-rng-size) \| [技术文档](plugins/size/README.md) |
+| **`endemic`** | `rng_endemic.dll`（`1.3.0`） | `0x166CFE1` / `0x0672FBC` / `0x1669CB6` / `0x1A4ACED` / `0x0271F25` / `0x166D12E` / `0x1A44FCC` | 覆盖环境生物地图刷新与捕获抽签，通过调用栈过滤共享随机函数，支持小金/普通/大金档位、按 `ecXXX_YY` 物种分流以及实时查 `rAnimalSize` 反算倍率或厘米数；另含稀有环境生物/大型个体鱼/地区稀有毛吉纯 RNG 必刷或屏蔽（遵守原版天气/时段/聚魔等级），支持游戏内简中名/英文别名选物种（如 `$rng endemic max`、`$rng endemic ec059_02 exact 25.5cm`、`$rng endemic rare 月羽天母 on`） | [mhw-rng-endemic](https://github.com/Miraboreasyu/mhw-rng-endemic) \| [技术文档](plugins/endemic/README.md) |
+| **`thk`** | `rng_thk.dll`（`1.6.0`）+ `thk_presets\*.txt` | `0x1339C8C` | 通用 THK 随机节点探测、按怪物实例的决策与出招计数、计数门控、`reg0..21`（`var_0..21`）寄存器条件过滤、`rv0=` 探测输出、概率组合分枝、有序序列与热重读 `.txt` 预设；内置黑龙一阶段预设（`fatalis_p1_nasty` / `fatalis_p1_rv0_sequence`），并暴露 `"mhw.thk"` v1 伴生服务与 `CaptureRuntimeBlob` / `RestoreRuntimeBlob`（`$rng fatalis on` / `$rng thk probe on 91`） | [mhw-rng-thk](https://github.com/Miraboreasyu/mhw-rng-thk) \| [技术文档](plugins/thk/README.md) \| [预设语法指南](plugins/thk/PRESET_GUIDE.md) |
 | **`steam`** | `rng_steam.dll`（`1.3.0`） | `0x066679A` / `0x06667BB` / `0x05CA0A2` | 在 `ObserveOnly` 与 `Takeover` 下实时解码蒸汽机三键顺序、红槽倍率与隐藏保底，支持可选固定按键顺序（`$rng steam lock` 默认锁 `awd`）；有意保持仅依赖 `mhw_rng_api.h`，作为纯粹直连微内核参考示例 | [mhw-rng-steam](https://github.com/Miraboreasyu/mhw-rng-steam) \| [技术文档](plugins/steam/README.md) |
-| **`crit`** | `rng_crit.dll`（`1.0.0`） | `0x01F606D6`（+插件 `0x1F51380`） | 支持无视面板强制设定 `-100..100%` 会心率或跟随实时面板+弱特（`auto`）；内置纯随机、`m:n` 比例/序列、`mv_bank`、`mv_tier`、`bag` 与 `prd`，支持进出任务自动重置（`$rng crit autoreset on\|off`） | [mhw-rng-crit](https://github.com/Miraboreasyu/mhw-rng-crit) \| [技术文档](plugins/crit/README.md) |
-| **`inspector`** | `rng_inspector.dll` | 无热路径 Hook | 提供 1,697 处静态调用点与 793 个外层函数区间的双语词典与 `"mhw.catalog"` 查询服务、排行导出、`.pdata` 调用栈探针（`$rng trace`）及多尺度换算锁定（常用：`$rng top`、`$rng dump`、`$rng find <kw>`、`$rng fix meal 0`） | [mhw-rng-inspector](https://github.com/Miraboreasyu/mhw-rng-inspector) \| [技术文档](plugins/inspector/README.md) |
-| **`world`** *(内置)* | `mhw_world.dll` | 主线程 Tick 轮询 | 提供共享 15.23 世界上下文服务 `"mhw.world"`、进出图/天气/整点/回标题事件总线（`"mhw.world.*"`）与主线程安全 HUD 弹窗队列（`$rng world [status\|events on\|off\|popup]`），卸载后各业务插件可自动无感降级 | [world_plugin.cpp](world/world_plugin.cpp) |
+| **`crit`** | `rng_crit.dll`（`1.1.0`） | `0x01F606D6`（+插件 `0x1F51380`） | 支持无视面板强制设定 `-100..100%` 会心率或跟随实时面板+弱特（`auto`）；内置纯随机、`m:n` 比例/序列、`mv_bank`、`mv_tier`、`bag` 与 `prd`，支持进出任务自动重置（`$rng crit autoreset on\|off`），并暴露 `"mhw.crit"` v1 伴生服务与 `CaptureRuntimeBlob` / `RestoreRuntimeBlob` | [mhw-rng-crit](https://github.com/Miraboreasyu/mhw-rng-crit) \| [技术文档](plugins/crit/README.md) |
+| **`inspector`** | `rng_inspector.dll`（`2.4.0`） | 无热路径 Hook | 提供 1,697 处静态调用点与 793 个外层函数区间的双语词典与 `"mhw.catalog"` 查询服务、排行导出、`.pdata` 调用栈探针（`$rng trace`）及多尺度换算锁定（常用：`$rng top`、`$rng dump`、`$rng find <kw>`、`$rng fix meal 0`） | [mhw-rng-inspector](https://github.com/Miraboreasyu/mhw-rng-inspector) \| [技术文档](plugins/inspector/README.md) |
+| **`world`** *(内置)* | `mhw_world.dll`（`1.0.0`） | 主线程 Tick 轮询 | 提供共享 15.23 世界上下文服务 `"mhw.world"`（含 TAS 回退基线重锚定 `SyncBaseline`）、进出图/天气/整点/回标题事件总线（`"mhw.world.*"`）与主线程安全 HUD 弹窗队列（`$rng world [status\|events on\|off\|popup]`），卸载后各业务插件可自动无感降级 | [world_plugin.cpp](world/world_plugin.cpp) |
 
 ### 安装与内核基础指令
 
 1. **前置**：确保已安装 [Stracker's Loader](https://www.nexusmods.com/monsterhunterworld/mods/1982)。
 2. **部署**：将构建产物或发布文件按如下结构放入游戏目录：
-   - **（若使用 SharpPluginLoader）** 游戏根目录 `winmm.dll`（取自 [patches/spl/winmm.dll](patches/spl/winmm.dll)，已打最小补丁，用于避免回标题 `ResizeBuffers` 重挂窗口过程成环导致输入法与按键输入失效，详见 [SPL 补丁说明](patches/spl/README.md)）
+   - **（若使用 SharpPluginLoader，随发布包强制携带）** 游戏根目录 `winmm.dll`（取自 [patches/spl/winmm.dll](patches/spl/winmm.dll)，SHA256：`64DAAE7CC00EC2ADA0113EDEE1B95A551383968212E4C2E85EFFFFB8402CED34`，已打最小补丁，用于避免回标题 `ResizeBuffers` 重挂窗口过程成环导致输入法与按键输入失效，详见 [SPL 补丁说明](patches/spl/README.md)）
    - `nativePC\plugins\mhw_rng.dll`
    - `nativePC\plugins\mhw_rng.ini`
    - `nativePC\plugins\mhw_rng\mhw_world.dll`、`rng_size.dll`、`rng_endemic.dll`、`rng_thk.dll`、`rng_steam.dll`、`rng_crit.dll`、`rng_inspector.dll`
@@ -110,7 +113,7 @@ flowchart LR
 | `$rng` / `$rng status` | 查看引擎状态、当前总种子、轮次、已载入插件数与激活规则 |
 | `$rng help [cmd\|plugin]` | 列出核心指令与各插件注册的分组子命令，或查看指定指令/插件用法 |
 | `$rng selective` / `$rng on` / `$rng observe` / `$rng off` | 切换按需接管（默认）/ 全局接管 / 仅观测（原版结果）/ 关闭直通 |
-| `$rng seed <u64>` / `$rng reset` | 切换 64 位总种子或按 `Epoch` 归零全部确定性随机流 |
+| `$rng seed <u64\|random>` / `$rng seed auto [on\|off]` / `$rng reset` | 切换固定/随机 64 位总种子、开关每任务自动换种，或按 `Epoch` 归零全部确定性随机流 |
 | `$rng save [name]` / `$rng restore [name]` / `$rng saves` | 保存、恢复或列出内存中的全表二进制 RNG 状态快照 |
 | `$rng lang [zh\|en\|...]` / `$rng chat [on\|off]` | 实时切换显示语言（同步广播给所有插件）或开关原版聊天框同步回显 |
 | `$rng exec <file> [quiet]` | 从脚本文件批量执行命令（配合 `mhw_rng.ini` 的 `AutoExec` 可开机自启） |
@@ -120,9 +123,9 @@ flowchart LR
 
 ---
 
-## 三、Plugin SDK v3.5 与 Companion SDK 构建指南
+## 三、Plugin SDK v3.7 与 Companion SDK 构建指南
 
-MIRA 通过单头文件 [include/mhw_rng_api.h](include/mhw_rng_api.h) 向所有插件提供稳定的 C ABI（`kMhwRngApiVersion == 3`，向下兼容扩展至 v3.5），并配套纯头文件数学/世界偏移/服务协议（`mhw_rng_math.h`、`mhw_1523_world.h`、`mhw_world_api.h`、`mhw_catalog_api.h`），**编译插件不需要链接任何 `.lib` 导入库**。
+MIRA 通过单头文件 [include/mhw_rng_api.h](include/mhw_rng_api.h) 向所有插件提供稳定的 C ABI（`kMhwRngApiVersion == 3`，向下兼容扩展至 v3.7），并配套纯头文件数学/世界偏移/服务协议（`mhw_rng_math.h`、`mhw_1523_world.h`、`mhw_world_api.h`、`mhw_catalog_api.h`、`mhw_thk_api.h`、`mhw_crit_api.h`），**编译插件不需要链接任何 `.lib` 导入库**。
 
 ### 1. 插件导出约定与宿主能力
 
@@ -139,9 +142,10 @@ MIRA 通过单头文件 [include/mhw_rng_api.h](include/mhw_rng_api.h) 向所有
 | 条件与槽位规则 | `SetActiveCondition` / `SetCondMasterDerived` / `SetCondCustomSeed` / `SetCondFixedValue` / `SetCondSequence` / `SetCondBypass` / `ReleaseCondSlot` | Push 模式条件切换、按 `(rva, condId)` 写规则及回收 Tombstone 条件槽 |
 | Hook 链与观测 | `RegisterSlotHook` / `RegisterSlotHookEx`（`FilterVanilla` / `FilterSlot`）/ `RegisterGlobalObserver` / `RegisterLifecycleHook` | 按优先级挂载 Pre/Post/条件过滤回调、全游戏通配观测器与生命周期事件监听 |
 | 现场、栈回溯与封装 | `MhwRngDrawContext`（`callerRegs`、`xmm6/7`、`origArg*`、`origReturnRva`）/ `CaptureCallerRvas` / `RegisterTransparentWrapper` / `SetInstancePolicy` | 读取入口寄存器与 `XMM6/7`、SEH 保护 `.pdata` 多跳调用栈采集、自定义栈帧展开与私有 `MtRandom` 策略 |
-| 快照与状态恢复 | `GetCondSlotInfo` / `SnapshotActiveSlots` / `RestoreSlotState` / `CaptureStateBlob` / `RestoreStateBlob` | 读写单槽游标状态及 CRC32 校验二进制全表快照 |
+| 快照与状态恢复 | `GetCondSlotInfo` / `SnapshotActiveSlots` / `RestoreSlotState` / `CaptureStateBlob` / `RestoreStateBlob` | 读写单槽游标状态及 CRC32 校验二进制全表快照（v2 同步含私有实例标签，可配合 `mhw.world` `SyncBaseline` 与 `mhw.thk`/`mhw.crit` `CaptureRuntimeBlob`） |
 | 聊天、多语言与补全 | `RegisterSubcommand` / `RegisterSubcommandCompleter` / `SelectText` / `Register*I18n` / `GetLanguage` / `ExecuteCommand` / `RegisterSiteMeta` / `SetFallbackMetaResolver` / `ChatPrintAsync` | 挂载 `$rng <subcmd>`、多级 `Tab` 自动补全、`active->en->zh` 本地化、命令路由与异步主线程聊天输出 |
-| Tick、事件总线与服务 | `RegisterMainThreadTick` / `SubscribeEvent` / `EmitEvent` / `RegisterService` / `MhwRngServiceGuard<T>` | 主线程每帧轮询、精确/`prefix.*`/`*` 主题事件总线与带原子租约排空的跨插件共享服务 |
+| Tick、事件总线与服务 | `RegisterMainThreadTick` / `SubscribeEvent` / `EmitEvent` / `RegisterService` / `MhwRngServiceGuard<T>` | 主线程每帧轮询、精确/`prefix.*`/`*` 主题事件总线与带原子租约排空的跨插件共享服务（`mhw.world` / `mhw.catalog` / `mhw.thk` / `mhw.crit`） |
+| 熵种子、自动重抽与快速旁路（v3.6–v3.7） | `GenerateRandomSeed` / `SetAutoReseedOnQuest` / `SetAutoReseedSuppressed` / `PushThreadFastBypass` / `PopThreadFastBypass` | OS CSPRNG 64 位熵种子、每任务自动换种与插件抑制锁、以及仅旁路 `MtRandom`（`src=1..6`）的可嵌套线程局部快速旁路 |
 
 ### 2. 最小可编译插件示例
 
@@ -200,8 +204,8 @@ git clone --recursive https://github.com/Miraboreasyu/mhw-rng.git
 ```
 
 - **全量构建**：执行 [`build.bat`](build.bat)，同步全部子模块 SDK 头文件并编译产出 `build\mhw_rng.dll`、`build\mhw_rng\mhw_world.dll`、`build\mhw_rng\rng_*.dll` 与 `build\mhw_rng\thk_presets\fatalis_p1_nasty.txt`。
-- **脱机回归测试**：执行 [`run_tests.bat`](run_tests.bat)（需通过参数或环境变量 `MHW_TEXT_BIN` 指定解壳后的 15.23 `.text` 段文件 `text_1523.bin`），在真实游戏机器码上验证 10 处 W^X Hook、8 线程隔离、`mhw_world.dll`、全部 6 个官方插件与 **Test 1–25**（SDK v3.5）。
-- **发布打包**：执行 `python tools/package_release.py --out <zip路径>`（或 `--check` 预检），自动将补丁版 `winmm.dll`（[patches/spl/winmm.dll](patches/spl/winmm.dll)）与 `build\` 的 10 个运行时文件打入纯净发布包（不含源码与说明文档）。
+- **脱机回归测试**：执行 [`run_tests.bat`](run_tests.bat)（需通过参数或环境变量 `MHW_TEXT_BIN` 指定解壳后的 15.23 `.text` 段文件 `text_1523.bin`），在真实游戏机器码上验证 10 处 W^X Hook、8 线程隔离、`mhw_world.dll`、全部 6 个官方插件与 **Test 1–29**（含 SDK v3.6 熵种子/自动换种、v3.7 TLS fast-bypass / O(1) 实例标签 / 64 分片追踪、伴生服务与 `StateBlob` 还原）。
+- **发布打包**：执行 `python tools/package_release.py --out <zip路径>`（或 `--check` 预检），自动将强制携带的补丁版 `winmm.dll`（[patches/spl/winmm.dll](patches/spl/winmm.dll)）与 `build\` 的 10 个运行时文件打入纯净发布包（共 11 项，不含源码与说明文档）。
 
 ### 4. 技术文档导航
 

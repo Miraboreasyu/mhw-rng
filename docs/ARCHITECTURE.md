@@ -1,6 +1,6 @@
-# `mhw_rng` 核心框架与插件 SDK（v3.6）技术文档
+# `mhw_rng` 核心框架与插件 SDK（v3.7.0）技术文档
 
-本文档说明 `mhw_rng` 随机数接管框架的职责划分、底层 Hook 点位、MASM 寄存器现场捕获层、复合条件槽数据结构、多插件 Hook 链与后置过滤机制、内置世界服务层（`mhw_world.dll`）、插件热重载流程以及插件 SDK（`kMhwRngApiVersion == 3`，向后兼容并追加扩展至 v3.6）接口规范。目标客户端版本为《怪物猎人：世界 冰原》Steam 15.23（Build 15539686，默认镜像基址 `0x140000000`）。
+本文档说明 `mhw_rng` 随机数接管框架的职责划分、底层 Hook 点位、MASM 寄存器现场捕获层、复合条件槽数据结构、多插件 Hook 链与后置过滤机制、内置世界服务层（`mhw_world.dll`）与伴生服务协议（`mhw.thk` / `mhw.crit`）、v3.7 热路径优化与确定性 `StateBlob` 快照/还原、插件热重载流程以及插件 SDK（`kMhwRngApiVersion == 3`，向后兼容并追加扩展至 v3.7）接口规范。目标客户端版本为《怪物猎人：世界 冰原》Steam 15.23（Build 15539686，默认镜像基址 `0x140000000`）。
 
 > [!NOTE]
 > **职责边界与延伸阅读**
@@ -28,9 +28,9 @@ flowchart TD
         Host["影拷贝插件宿主与生命周期广播 (plugin_host.cpp)"]
     end
 
-    subgraph Services["共享上下文与配套头文件 (SDK v3.5)"]
-        World["mhw_world.dll (mhw.world 服务 / mhw.world.* 事件 / 主线程弹窗)"]
-        SdkHeaders["配套头文件: mhw_rng_math.h / mhw_1523_world.h / mhw_world_api.h / mhw_catalog_api.h"]
+    subgraph Services["共享上下文与配套头文件 (SDK v3.7)"]
+        World["mhw_world.dll (mhw.world 服务 / SyncBaseline / mhw.world.* 事件 / 主线程弹窗)"]
+        SdkHeaders["配套头文件: mhw_rng_math.h / mhw_1523_world.h / mhw_world_api.h / mhw_catalog_api.h / mhw_thk_api.h / mhw_crit_api.h"]
     end
 
     subgraph Plugins["业务子插件 nativePC/plugins/mhw_rng/*.dll"]
@@ -57,11 +57,11 @@ flowchart TD
 
 | 组件 | 游戏目录部署路径 | 对应源码 | 说明 |
 | :--- | :--- | :--- | :--- |
-| 核心模块 | `nativePC\plugins\mhw_rng.dll` | [dllmain.cpp](../src/dllmain.cpp)、[console_core.cpp](../src/console_core.cpp)、[console_overlay.cpp](../src/console_overlay.cpp)、[rng_trampolines.asm](../src/rng_trampolines.asm)、[rng_engine.cpp](../src/rng_engine.cpp)、[plugin_host.cpp](../src/plugin_host.cpp)、[hook.cpp](../src/hook.cpp) | 底层 Hook、游戏内终端窗口 (DX11/DX12/HDR + Readline + Tab 补全)、MASM 寄存器捕获、复合槽表、事件总线与服务宿主 |
-| 世界服务提供者 | `nativePC\plugins\mhw_rng\mhw_world.dll` | [world_plugin.cpp](../world/world_plugin.cpp) | 暴露 `"mhw.world"` v1 服务、轮询 15.23 世界单例触发 `"mhw.world.*"` 事件、主线程排空 HUD 弹窗、`$rng world` 指令 |
+| 核心模块 | `nativePC\plugins\mhw_rng.dll` | [dllmain.cpp](../src/dllmain.cpp)、[console_core.cpp](../src/console_core.cpp)、[console_overlay.cpp](../src/console_overlay.cpp)、[rng_trampolines.asm](../src/rng_trampolines.asm)、[rng_engine.cpp](../src/rng_engine.cpp)、[plugin_host.cpp](../src/plugin_host.cpp)、[hook.cpp](../src/hook.cpp)、[audio_mark.cpp](../src/audio_mark.cpp)、[hud_mark.cpp](../src/hud_mark.cpp)、[peer_beacon.cpp](../src/peer_beacon.cpp) | 底层 Hook、游戏内终端窗口 (DX11/DX12/HDR + Readline + Tab 补全)、MASM 寄存器捕获、复合槽表 + 64 分片追踪 + TLS fast-bypass、事件总线与服务宿主、WASAPI 音频后处理与超宽屏 HUD 适配 |
+| 世界服务提供者 | `nativePC\plugins\mhw_rng\mhw_world.dll` | [world_plugin.cpp](../world/world_plugin.cpp) | 暴露 `"mhw.world"` v1 服务（含 TAS 回退重锚定 `SyncBaseline`）、轮询 15.23 世界单例触发 `"mhw.world.*"` 事件、主线程排空 HUD 弹窗、`$rng world` 指令 |
 | 配置文件 | `nativePC\plugins\mhw_rng.ini` | [mhw_rng.ini](../mhw_rng.ini)、[log_config.cpp](../src/log_config.cpp) | 启动模式 `BootMode`、存档种子保护 `ProtectSaveSeeds`、初始 `MasterSeed`（支持整数或 `random`/`rand`/`auto`）、`AutoReseedOnQuest`（默认 `false`）、自动加载插件开关、按地址配置的 `[SlotOverrides]` |
-| 热加载缓存目录 | `nativePC\plugins\mhw_rng\.hotload\` | [plugin_host.cpp](../src/plugin_host.cpp#L278-L295) | 运行时自动创建的隐藏目录，存放影拷贝后的临时 DLL |
-| 插件 SDK 与配套头文件 | *(纯头文件，无需链接 `.lib`)* | [mhw_rng_api.h](../include/mhw_rng_api.h)、[mhw_rng_math.h](../include/mhw_rng_math.h)、[mhw_1523_world.h](../include/mhw_1523_world.h)、[mhw_world_api.h](../include/mhw_world_api.h)、[mhw_catalog_api.h](../include/mhw_catalog_api.h) | 核心 C ABI、纯头文件数学/SEH 读取器、15.23 偏移常量与 `"mhw.world"` / `"mhw.catalog"` 服务 ABI |
+| 热加载缓存目录 | `nativePC\plugins\mhw_rng\.hotload\` | [plugin_host.cpp](../src/plugin_host.cpp) | 运行时自动创建的隐藏目录，存放影拷贝后的临时 DLL |
+| 插件 SDK 与配套头文件 | *(纯头文件，无需链接 `.lib`)* | [mhw_rng_api.h](../include/mhw_rng_api.h)、[mhw_rng_math.h](../include/mhw_rng_math.h)、[mhw_1523_world.h](../include/mhw_1523_world.h)、[mhw_world_api.h](../include/mhw_world_api.h)、[mhw_catalog_api.h](../include/mhw_catalog_api.h)、[mhw_thk_api.h](../include/mhw_thk_api.h)、[mhw_crit_api.h](../include/mhw_crit_api.h) | 核心 C ABI、纯头文件数学/SEH 读取器、15.23 偏移常量与 `"mhw.world"` / `"mhw.catalog"` / `"mhw.thk"` / `"mhw.crit"` 服务 ABI |
 | 官方插件：`inspector` | `nativePC\plugins\mhw_rng\rng_inspector.dll` | [inspector_plugin.cpp](https://github.com/Miraboreasyu/mhw-rng-inspector/blob/main/inspector_plugin.cpp) | 详见《`rng_inspector` 插件技术文档》([README.md](https://github.com/Miraboreasyu/mhw-rng-inspector/blob/main/README.md)) |
 | 官方插件：`size` | `nativePC\plugins\mhw_rng\rng_size.dll` | [size_plugin.cpp](https://github.com/Miraboreasyu/mhw-rng-size/blob/main/size_plugin.cpp) | 详见《`rng_size` 插件技术文档》([README.md](https://github.com/Miraboreasyu/mhw-rng-size/blob/main/README.md)) |
 | 官方插件：`endemic` | `nativePC\plugins\mhw_rng\rng_endemic.dll` | [endemic_plugin.cpp](https://github.com/Miraboreasyu/mhw-rng-endemic/blob/main/endemic_plugin.cpp) | 详见《`rng_endemic` 插件技术文档》([README.md](https://github.com/Miraboreasyu/mhw-rng-endemic/blob/main/README.md)) |
@@ -94,15 +94,16 @@ flowchart TD
 - **`.pdata` 通用多跳栈回溯**：`MhwRngHostApi::CaptureCallerRvas(ctx, outRvas, maxDepth)`（安全包装 `MhwRng_HostCaptureCallerRvas` 与 C 导出 `MhwRng_CaptureCallerRvas`）在 SEH 保护与零堆分配下基于 `RtlLookupFunctionEntry` + `RtlVirtualUnwind`（遇到未含 `.pdata` 的自定义 wrapper 时协同 `RegisterTransparentWrapper` 帧深表）按序收集主模块调用链 RVA，突破固定 2 跳限制。
 - **动态透明包装展开**：在 `ComputeCallSiteRva`（[rng_engine.cpp](../src/rng_engine.cpp)）中内置 8 处透明包装（`0x04F71BF`、`0x2396F02`、`0x2396F2D`、`0x197D6A2`、`0x197D6B5`、`0x0672FBC`、`0x02CAB1E`、`0x02CD9D1`），支持插件通过 `RegisterTransparentWrapper` 扩展自定义帧深并做最多 2 层展开，展开前的原始返回地址保存在 `ctx->origReturnRva`。
 - **`CALL` 指令地址对齐**：`NormalizeUserSiteAddress` 支持直接传入虚拟地址或 RVA；若传入地址处是目标为上述 10 个入口之一的 5 字节 `E8 rel32` 指令，则自动 `+5` 转换为对应的返回地址 RVA。
-- **局部 `MtRandom` / `mt19937_heap` 实例策略**：内核维护 512 项实例策略表，并在 `SetInstancePolicy` 中提供 `Auto` / `FollowOwnState` / `ForceSlotControl` 三种接管策略；未显式指定时按本轮（`Epoch`）内是否由构造/初始化点指定过自定义种子自动判别。
+- **局部 `MtRandom` / `mt19937_heap` 实例策略与 `O(1)` 标签短路（v3.7）**：内核维护 512 项实例策略表 `g_instanceTags`（配合原子计数 `g_instanceTagCount`），并在 `SetInstancePolicy` 中提供 `Auto` / `FollowOwnState` / `ForceSlotControl` 三种接管策略；未显式指定时按本轮（`Epoch`）内是否由构造/初始化点指定过自定义种子自动判别。v3.7 起当 `g_instanceTagCount == 0` 时热路径在 `O(1)` 内直接短路，无需扫描 512 项表。
+- **线程局部快速旁路 `PushThreadFastBypass` / `PopThreadFastBypass`（v3.7）**：为渲染/特效工作线程等高频非玩法调用路径提供可嵌套的每线程深度计数（`g_tlsFastBypassDepth`）。旁路生效期间**仅** `MtRandom` 家族（`src=1..6`）走零锁零原子快速路径：私有实例原地步进自身 4 字状态，全局 `MtRandom::sInstance` 重定向至线程局部非零缓冲区 `g_tlsFastPrng[4]`（永不改写全局 `sInstance`），不进入槽表查询或触发观测器；次级 PRNG 源（`src=7..11`）仍保持完整拦截。
 
 ### 3. 跳板内存池、链式 Hook 与三阶段启动
 [hook.cpp](../src/hook.cpp) 的 `InitArena` 在第一阶段即在主程序镜像 `±2 GB` 范围内预保留一块 **64 KB（16 × 4 KB）** 连续虚拟地址空间，用于严格 W^X 跳板生成：
 1. **第 0 页（4 KB 核心跳板页）**：`PrepareDetour` 在 `PAGE_READWRITE` 权限下生成核心随机数入口的原始头部指令跳板与 14 字节绝对跳转中继；若目标入口首字节已经是 `0xE9`（已被其它插件先行挂钩），则解析既有跳转目标并串联为原函数入口，避免互相覆盖。随后 `SealAndActivateAll` 将该页权限修改为 `PAGE_EXECUTE_READ` 并调用 `FlushInstructionCache`，再通过期望字节 CAS 将 5 字节 `E9 rel32` 写入各目标入口（若检测到并发改写则回滚并重试）。
-2. **第 1..15 页（15 × 4 KB 预留独立跳板池）**：供第二阶段的 `InstallStandaloneDetour5`（挂钩 `sChat::DispatchChatEntry`、`sChat::move`、可选 `D3DPresent` 及后续重新串联）按页按需提交。单页先以 `PAGE_READWRITE` 提交并写入中继与原字节，密封为 `PAGE_EXECUTE_READ` 后再修改目标入口，避免后期加载 Mod 造成 `±2 GB` 地址空间碎片化后分配失败。
+2. **第 1..15 页（15 × 4 KB 预留独立跳板池）**：供第二阶段的 `InstallStandaloneDetour5`（挂钩 `sChat::DispatchChatEntry`、`sChat::move`、`sKeyboard::move`、`uMhGUI::moveAfter`、可选 `D3DPresent` 及后续重新串联）按页按需提交。单页先以 `PAGE_READWRITE` 提交并写入中继与原字节，密封为 `PAGE_EXECUTE_READ` 后再修改目标入口，避免后期加载 Mod 造成 `±2 GB` 地址空间碎片化后分配失败。
 3. **三阶段启动与自愈检查（[dllmain.cpp](../src/dllmain.cpp) `InitWorker`）**：
    - **Phase 1**：轮询等待 5 处核心 `MtRandom` 入口与 `sChat::DispatchChatEntry` 完成解壳后，初始化 64 KB 跳板池、激活 10 处底层随机数钩子并自动加载子插件。
-   - **Phase 2**：等待并发启动插件完成初始化（不少于 `800 ms`，待 `sChat` 实例就绪或最多 `3000 ms`），安装 `sChat::DispatchChatEntry`、`sChat::move` 与可选 `D3DPresent` 钩子，并投递启动就绪通知（`[RNG] mhw_rng v3.3 已就绪...`），由 `sChat::move` 在主线程刷新（若 `sChat::move` 未挂钩则回退至场景轮询投递）。
+   - **Phase 2**：等待并发启动插件完成初始化（不少于 `800 ms`，待 `sChat` 实例就绪或最多 `3000 ms`），初始化 `peer_beacon` 与 WASAPI COM 虚表音频后处理（[audio_mark.cpp](../src/audio_mark.cpp)，`IAudioClient` + `IAudioRenderClient`），安装 `sChat::DispatchChatEntry`、`sChat::move`、`sKeyboard::move`、`uMhGUI::moveAfter`（[hud_mark.cpp](../src/hud_mark.cpp) 超宽屏底部 HUD 布局自适应）与可选 `D3DPresent` 钩子，并投递启动就绪通知（`[RNG] mhw_rng v3.7 已就绪...`），由 `sChat::move` 在主线程刷新（若 `sChat::move` 未挂钩则回退至场景轮询投递）。
    - **Phase 3**：在安装后 `+1.5 s` 与 `+4.0 s` 调用 `WasUnchainedOverwrite5` 复检 `sChat::DispatchChatEntry` 与 `sChat::move`；若发现被后加载模组覆盖且未串联，自动重新挂载并串联原跳转链。
 
 ---
@@ -118,7 +119,7 @@ flowchart TD
   `condId == 0` 为基础槽；当插件定义条件编号 `condId > 0` 时，同一 `callSiteRva` 在不同条件下对应不同的 `RngSlot` 实例。不再使用的 `condId > 0` 条件槽可通过 `ReleaseCondSlot` 标记为 Tombstone 并回收槽位配额。
 - **可回收长序列**：长度 `<= 8` 的序列存于槽内 `inlineSeq`；`> 8` 的序列在槽自旋锁外按需分配堆缓冲并在替换、清理或释放槽位时归还内存，避免反复热重载或切换序列造成静态池耗尽。
 - **子流初始化与推进**：当槽位记录的 `seededEpoch` 与全局 `g_seedEpoch` 不一致时，使用 `SplitMix64` 将 `(Seed, RVA, CondID)` 混合生成非全零的 128 位初始状态 `state[0..3]`，之后每次抽取调用与原版一致的 `StepMhwXorshift128` 推进。不同调用点或不同 `CondID` 之间互不影响推进次数。
-- **快照与恢复**：提供单槽写回 `RestoreSlotState` 及全表二进制快照/恢复 `CaptureStateBlob` / `RestoreStateBlob`（带 `'MRSS'` 魔数与 CRC32 校验）。
+- **确定性 `StateBlob` v2 快照与伴生服务恢复（v3.7）**：提供单槽写回 `RestoreSlotState` 及全表二进制快照/恢复 `CaptureStateBlob` / `RestoreStateBlob`（带 `'MRSS'` 魔数与 CRC32 校验）。v3.7 起默认生成 `version = 2`（向下兼容恢复 `v1`），在槽位记录之后追加 `StateBlobV2TagHeader` 与 `StateBlobTagRecord` 列表以同步保存/还原私有实例策略标签表（`g_instanceTags`、`g_tagRingCursor`、`g_instanceTagCount`）；配合 `mhw.world` 的 `SyncBaseline`（静默重锚定世界基线，避免回退超过 60 帧触发误判 `quest_enter`）及 `mhw.thk` / `mhw.crit` 的 `CaptureRuntimeBlob` / `RestoreRuntimeBlob`（分别采用 `'TKRB'` / `'CRRB'` 魔数校验），为 TAS 回退引擎提供端到端确定性状态恢复。
 
 ### 2. 全局运行模式（`MhwRngEngineMode`）与槽位模式（`MhwRngSlotMode`）
 
@@ -157,7 +158,7 @@ sequenceDiagram
         Kernel->>Slot: 访问 Slot[(activeCond << 32) | RVA]
         Slot-->>Game: 返回数值
     else hookChainIdxPlus1 > 0
-        Kernel->>Kernel: g_inFlightHookCalls++
+        Kernel->>Kernel: EnterInFlightHookCall() (64-shard)
         Kernel->>Chain: 按 priority 执行 Pre 链 (最多 8 个 Hook)
         alt Pre 返回 ReturnValue / ReturnFloatBits
             Kernel->>Slot: 更新计数与 lastValue
@@ -171,15 +172,15 @@ sequenceDiagram
             Kernel->>Slot: 按目标 condId 抽取或生成结果
         end
         Kernel->>Chain: 触发只读 postFn 与 GlobalObserver
-        Kernel->>Kernel: g_inFlightHookCalls--
+        Kernel->>Kernel: LeaveInFlightHookCall(shard)
         Kernel-->>Game: 返回最终结果
     end
 ```
 
 1. **Push 模式（`SetActiveCondition`）**：
    插件在外部时机修改基础槽的原子字段 `activeCond`。抽签路径无需进入函数回调，适合随任务状态或配置切换的全局条件。
-2. **Pull 模式优先级链与多插件串联后置过滤（`RegisterSlotHook` / `RegisterSlotHookEx`）**：
-   同一 `RVA` 允许最多 8 个插件回调按 `priority`（升序）组成不可变 Hook 链，热路径无锁读取并在原子切换后通过 `g_inFlightHookCalls` 静默等待回收旧链：
+2. **Pull 模式优先级链、64 分片在途追踪与多插件串联后置过滤（`RegisterSlotHook` / `RegisterSlotHookEx`）**：
+   同一 `RVA` 允许最多 8 个插件回调按 `priority`（升序）组成不可变 Hook 链，热路径无锁读取并在原子切换后通过 **64 缓存行对齐分片 `g_inFlightShards[64]`**（按 `GetCurrentThreadId()` 哈希分片，消除多核共享单一原子变量的 Dekker 缓存行乒乓争用）在 `WaitForInFlightHooksDrain()` 中静默等待全部分片归零后再回收旧链：
    - **Pre 阶段**：返回 `kMhwRngActionContinue` 或 `kMhwRngActionUseCondition` 继续流向下一插件；返回 `ClaimCondition` / `ReturnValue` / `ReturnFloatBits` / `Bypass` 时结束 Pre 链并立即生效；
    - **多插件串联 `FilterVanilla`**：Pre 返回 `kMhwRngActionFilterVanilla`（或注册时携带 `kMhwRngHookFilterVanilla` 标志）不会中断 Pre 链，而是将所有匹配的 Filter 按 `(priority, regSeq)` 顺序串联。Pre 阶段结束后仅执行一次原版随机生成函数，写入 `ctx->vanillaValue0/1`/`vanillaFloat`，再依次调用各 Filter 的 `postFn`（附带 `kMhwRngDrawFlagCanModify`），后者产生的 `ctx->finalValue0/1`/`finalFloat` 会沿链透传给下游 Filter；
    - **确定性槽结果后置改写 `FilterSlot`**：Pre 返回 `kMhwRngActionFilterSlot`（或注册时携带 `kMhwRngHookFilterSlot` 标志）时，先按正常槽规则（含 `Selective` 原版放行或 `Sequence`/`CustomSeed`/`MasterDerived` 抽签）生成结果，再按 `(priority, regSeq)` 顺序调用挂载的 `postFn`（附带 `kMhwRngDrawFlagCanModify`）做区间夹紧/保底改写，插件无需在 `preFn` 里手动调用 `ctx->DrawDeterministic(...)` 再走 `ReturnValue`；
@@ -199,19 +200,19 @@ Windows 的 `LoadLibrary` 会锁定磁盘上的目标 DLL 文件，导致游戏�
 ### 2. 两级锁与卸载静默等待
 为避免热重载等待与插件回调产生锁顺序死锁，宿主将互斥锁拆分为两级：
 - **`g_lifecycleMx`（生命周期递归锁）**：串行化插件的加载、卸载、整体重载与聊天子命令执行（防止子命令执行中途插件被卸载）。
-- **`g_registryMx`（注册表叶子锁）**：仅保护内存中的插件列表、子命令表、RVA 元数据表与兜底解析器列表，不在调用插件函数、`LoadLibrary`/`FreeLibrary` 或等待回调排空期间持有。插件短名称另存于静态定长数组 `g_shortNameCache`，使 `GetPluginShortName` 可无锁返回稳定指针。
+- **`g_registryMx`（注册表叶子锁）**：仅保护内存中的插件列表、子命令表、RVA 元数据表与兜底解析器列表，不在调用插件函数、`LoadLibrary`/`FreeLibrary` 或等待回调排空期间持有。插件短名称另存于静态定长数组 `g_shortNameCache`，使 `GetPluginShortName` 可无锁返回稳定指针；加载时强制校验 `shortName` 为 1..24 位小写 `[a-z_]` 且不得为 `"kernel"`，同名冲突自动追加 `_2`/`_3` 后缀。
 
 卸载或重载单个插件（`UnloadByIdLifecycleLocked`）按以下四步执行：
-1. **摘除回调并等待在途调用结束**：调用 `rng::DetachAllHooksForPluginAndWait(id)`，摘除该插件拥有的槽位钩子项（并重建受影响的 `RvaHookChain`、`hookChainIdxPlus1`）、全局观测器与动态透明包装，随后轮询等待原子计数 `g_inFlightHookCalls == 0`，确保没有工作线程仍在该插件代码段中执行。
-2. **清理注册项与槽位规则**：移除 `ownerId == id` 的所有聊天子命令、站点元数据、兜底解析器与生命周期钩子（`g_lifecycleHooks`），并调用 `rng::ClearRulesByOwner(id)` 将该插件名下的复合槽重置为 `MasterDerived`。
+1. **摘除回调并等待在途调用结束**：调用 `rng::DetachAllHooksForPluginAndWait(id)`，摘除该插件拥有的槽位钩子项（并重建受影响的 `RvaHookChain`、`hookChainIdxPlus1`）、全局观测器与动态透明包装，随后执行 `seq_cst` 栅栏并等待 64 个在途分片 `g_inFlightShards[0..63]` 全部归零，确保没有工作线程仍在该插件代码段中执行。
+2. **清理注册项与槽位规则**：移除 `ownerId == id` 的所有聊天子命令、站点元数据、兜底解析器、生命周期钩子、主线程 Tick、事件订阅与活跃服务（排空租约），释放该插件持有的 `AutoReseedSuppressed` 锁，并调用 `rng::ClearRulesByOwner(id)` 将该插件名下的复合槽重置为 `MasterDerived`。
 3. **停机通知**：在 SEH 保护下调用插件导出的 `MhwRngPlugin_Shutdown()`。
 4. **释放模块**：调用 `FreeLibrary` 卸载影子 DLL，并尝试删除对应的 `.hotload\*.dll` 临时文件。
 
 ---
 
-## 六、插件开发接口规范（Plugin SDK v3.6）
+## 六、插件开发接口规范（Plugin SDK v3.7）
 
-核心微内核只需包含单一头文件 [mhw_rng_api.h](../include/mhw_rng_api.h)，无需链接任何导入库；需要数学/15.23 结构辅助或跨插件服务时，可按需额外包含 Companion SDK 头文件（[mhw_rng_math.h](../include/mhw_rng_math.h)、[mhw_1523_world.h](../include/mhw_1523_world.h)、[mhw_world_api.h](../include/mhw_world_api.h)、[mhw_catalog_api.h](../include/mhw_catalog_api.h)）。`rng_steam.dll` 有意保持仅依赖 `mhw_rng_api.h`，作为纯粹的微内核开发范例。
+核心微内核只需包含单一头文件 [mhw_rng_api.h](../include/mhw_rng_api.h)，无需链接任何导入库；需要数学/15.23 结构辅助或跨插件服务时，可按需额外包含 Companion SDK 头文件（[mhw_rng_math.h](../include/mhw_rng_math.h)、[mhw_1523_world.h](../include/mhw_1523_world.h)、[mhw_world_api.h](../include/mhw_world_api.h)、[mhw_catalog_api.h](../include/mhw_catalog_api.h)、[mhw_thk_api.h](../include/mhw_thk_api.h)、[mhw_crit_api.h](../include/mhw_crit_api.h)）。`rng_steam.dll` 有意保持仅依赖 `mhw_rng_api.h`，作为纯粹的微内核开发范例。
 
 ### 1. 必选与可选导出函数
 每个子插件 DLL 需以 C 链接约定导出以下函数：
@@ -238,8 +239,9 @@ Windows 的 `LoadLibrary` 会锁定磁盘上的目标 DLL 文件，导致游戏�
 | 实例策略 | `SetInstancePolicy` / `GetInstancePolicy` | 控制私有 `MtRandom` 实例沿用自身状态或强制由调用点槽接管 |
 | 命令与元数据 | `RegisterSubcommand` / `RegisterSubcommandCompleter` / `RegisterSiteMeta` / `SetFallbackMetaResolver` / `QuerySiteMeta` / `FormatSlotCustom` | 注册 `$rng <subcmd>` 子命令、多级 Tab 补全回调、站点别名、描述及词典解析器（也可用 `MhwRng_Register*Bi` 与 `MhwRng_Tr` 头文件内联辅助） |
 | 主线程与事件总线 | `RegisterMainThreadTick` / `UnregisterMainThreadTick` / `SubscribeEvent` / `UnsubscribeEvent` / `EmitEvent` | 挂载每帧主线程轮询回调（通过 `sKeyboard::move` 驱动及 `MhwRng_PumpMainThreadTicks()` 触发）、按精确名/`prefix.*`/`*` 订阅主题消息（递归上限 8 层） |
-| 跨插件服务注册表 | `RegisterService` / `UnregisterService` / `AcquireService` / `ReleaseService` + `MhwRngServiceGuard<T>` | 64 槽位命名版本化服务表，使用原子 `generation` 与 `inFlightRefs` 在热卸载/热重载前排空所有活跃租约，防止悬空函数指针 |
+| 跨插件服务注册表 | `RegisterService` / `UnregisterService` / `AcquireService` / `ReleaseService` + `MhwRngServiceGuard<T>` | 64 槽位命名版本化服务表（含 `"mhw.world"`、`"mhw.catalog"`、`"mhw.thk"`、`"mhw.crit"`），使用原子 `generation` 与 `inFlightRefs` 在热卸载/热重载前排空所有活跃租约，防止悬空函数指针 |
 | 熵种子与进图重抽控制（v3.6） | `GenerateRandomSeed` / `SetAutoReseedOnQuest` / `IsAutoReseedOnQuestEnabled` / `SetAutoReseedSuppressed` / `IsAutoReseedSuppressed`（建议走 `MhwRng_Host*` 辅助） | 懒加载 OS CSPRNG 生成 64 位熵种子；开关进本自动重抽；由宿主追踪持有插件 `selfId` 的抑制锁（插件卸载/重载时自动释放） |
+| 线程局部快速旁路（v3.7） | `PushThreadFastBypass` / `PopThreadFastBypass`（建议走 `MhwRng_HostPush/PopThreadFastBypass` 辅助） | 可嵌套 per-thread 旁路，仅跳过 `MtRandom` 家族（`src=1..6`，全局 `sInstance` 重定向至 `g_tlsFastPrng[4]`），`src=7..11` 仍保持拦截 |
 
 ### 3. 插件线程安全与编写约束
 1. **锁顺序要求**：插件内部若使用互斥锁保护自有状态，应将其视为纯叶子锁，**不要在持有插件内部互斥锁的同时调用 `host->...` 接口**。原因在于宿主执行 `FormatSlotCustom` 等查询时可能从外部调用插件回调，若插件持锁反向调用宿主或槽位接口，容易引入锁顺序反转。
@@ -320,5 +322,5 @@ cl.exe /nologo /std:c++17 /O2 /EHsc /MT /utf-8 /I "include" rng_meal.cpp /LD /Fe
 
 ### 2. 构建、脱机回归测试与发布打包
 - 运行 [build.bat](../build.bat)：依次执行 `sync_plugin_sdks.bat` 与 `ml64` 汇编 [rng_trampolines.asm](../src/rng_trampolines.asm)，再使用 MSVC x64 编译产出 `build\mhw_rng.dll`、`build\mhw_rng\mhw_world.dll`、`build\mhw_rng\rng_inspector.dll`、`build\mhw_rng\rng_size.dll`、`build\mhw_rng\rng_endemic.dll`、`build\mhw_rng\rng_thk.dll`、`build\mhw_rng\rng_steam.dll`、`build\mhw_rng\rng_crit.dll` 及 `build\mhw_rng\thk_presets\fatalis_p1_nasty.txt`。
-- 运行 [run_tests.bat](../run_tests.bat)（入口：[test_main.cpp](../tests/test_main.cpp)，拆分为 7 个模块支持 `--list` 与 `--filter <name>`）：在测试进程中加载 `text_1523.bin`，安装全部 10 处 W^X Hook，验证 **Test 1–25** 全量回归场景（8 线程隔离、`rng_size`、`rng_endemic`、`rng_thk`、`rng_crit`、`rng_steam`、`rng_inspector` 与 `mhw_world.dll`），覆盖 SDK v3.0–v3.5 全部能力（主线程 Tick、事件总线精确/通配与递归防重入、4 线程 `ServiceGuard` 并发热重载 `mhw_world.dll`、模拟 15.23 进图/聚魔/天气/回标题状态机与无 `mhw_world` 时优雅降级）。
+- 运行 [run_tests.bat](../run_tests.bat)（入口：[test_main.cpp](../tests/test_main.cpp)，拆分为 7 个模块支持 `--list` 与 `--filter <name>`）：在测试进程中加载 `text_1523.bin`，安装全部 10 处 W^X Hook，验证 **Test 1–29** 全量回归场景（8 线程隔离、`rng_size`、`rng_endemic`、`rng_thk` v1.6.0、`rng_crit` v1.1.0、`rng_steam` v1.3.0、`rng_inspector` v2.4.0 与 `mhw_world.dll`），覆盖 SDK v3.0–v3.7 全部能力（主线程 Tick、事件总线、4 线程 `ServiceGuard` 并发热重载、伴生服务 `"mhw.thk"`/`"mhw.crit"`、v3.6 熵种子/进图重抽/抑制锁、v3.7 `O(1)` 实例标签/64 分片排空/TLS fast-bypass 与 `StateBlob` v2 / 运行时状态还原、WASAPI 音频与超宽屏 HUD 适配等）。
 - 发布打包：执行 `python tools/package_release.py --check`（或 `--out <zip路径>`），将 [patches/spl/winmm.dll](../patches/spl/winmm.dll) 与游戏实际加载的 10 个运行时文件（共 11 项）打包为纯净发布包，具体维护与发版检查流程详见 [MAINTENANCE_AND_TESTING.md](MAINTENANCE_AND_TESTING.md)。

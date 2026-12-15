@@ -1,9 +1,9 @@
-# MIRA Standalone Plugin Developer Guide (SDK v3.6)
+# MIRA Standalone Plugin Developer Guide (SDK v3.7)
 
 This guide enables any developer or AI harness to build **new standalone MIRA (`mhw_rng`) plugins** cleanly **outside** the core `mhw_rng` repository, without touching `mhw_rng`'s `build.bat`, `.gitmodules`, or `tests/`.
 
-> **Target Platform**: *Monster Hunter: World – Iceborne* Steam `15.23` (`Build 15539686`, `ImageBase = 0x140000000`) + `mhw_rng.dll` SDK v3.6 (`kMhwRngApiVersion == 3`, append-only extensions).
-> **Full C ABI Reference**: [`include/mhw_rng_api.h`](../include/mhw_rng_api.h) | **Companion Headers**: [`mhw_rng_math.h`](../include/mhw_rng_math.h), [`mhw_1523_world.h`](../include/mhw_1523_world.h), [`mhw_world_api.h`](../include/mhw_world_api.h), [`mhw_catalog_api.h`](../include/mhw_catalog_api.h) | **Microkernel Design**: [`docs/ARCHITECTURE.md`](ARCHITECTURE.md).
+> **Target Platform**: *Monster Hunter: World – Iceborne* Steam `15.23` (`Build 15539686`, `ImageBase = 0x140000000`) + `mhw_rng.dll` SDK v3.7 (`kMhwRngApiVersion == 3`, append-only extensions).
+> **Full C ABI Reference**: [`include/mhw_rng_api.h`](../include/mhw_rng_api.h) | **Companion Headers**: [`mhw_rng_math.h`](../include/mhw_rng_math.h), [`mhw_1523_world.h`](../include/mhw_1523_world.h), [`mhw_world_api.h`](../include/mhw_world_api.h), [`mhw_catalog_api.h`](../include/mhw_catalog_api.h), [`mhw_thk_api.h`](../include/mhw_thk_api.h), [`mhw_crit_api.h`](../include/mhw_crit_api.h) | **Microkernel Design**: [`docs/ARCHITECTURE.md`](ARCHITECTURE.md).
 
 ---
 
@@ -22,7 +22,7 @@ Create a new directory alongside `mhw_rng` (e.g. `mods\<your_plugin_repo>\`):
 ├── .gitignore                (ignore build/, *.obj, *.lib, *.exp, *.pdb)
 ├── include/
 │   ├── mhw_rng_api.h         (copied by sync_sdk.bat; single-header core ABI)
-│   └── (optional) mhw_rng_math.h / mhw_1523_world.h / mhw_world_api.h / mhw_catalog_api.h
+│   └── (optional) mhw_rng_math.h / mhw_1523_world.h / mhw_world_api.h / mhw_catalog_api.h / mhw_thk_api.h / mhw_crit_api.h
 ├── sync_sdk.bat              (syncs headers from ..\mhw_rng\include\)
 ├── build.bat                 (MSVC x64 /LD build; supports --deploy)
 └── <plugin_name>_plugin.cpp  (one or more plugin DLL sources)
@@ -50,13 +50,13 @@ When `--deploy` is passed, copy the output DLL(s) into `<MHW_DIR>\nativePC\plugi
 
 ---
 
-## 2. SDK v3.6 Lifecycle, World Context & Event/Service APIs
+## 2. SDK v3.7 Lifecycle, World Context & Event/Service APIs
 
 Every plugin DLL exports up to 3 C functions (`MHW_RNG_PLUGIN_EXPORT`):
 
 1. `const MhwRngPluginDescriptor* MhwRngPlugin_GetInfo()`:
    - `targetApiVersion = kMhwRngApiVersion` (`3`)
-   - `shortName`: lowercase unique ID (`"coral"`, `"quest"`, etc. — used by `$rng reload <shortName>`)
+   - `shortName`: lowercase unique ID (`1..24` chars matching `[a-z_]`, never `"kernel"` — e.g. `"coral"`, `"quest"`; used by `$rng reload <shortName>`, collisions auto-suffix with `_2`, `_3`, ...).
 2. `bool MhwRngPlugin_Init(const MhwRngHostApi* host, MhwRngPluginId selfId)`:
    - Validate `host && host->apiVersion == kMhwRngApiVersion && host->exeBase`.
    - Seed any local PRNG (see Section 5.4).
@@ -75,10 +75,24 @@ Every plugin DLL exports up to 3 C functions (`MHW_RNG_PLUGIN_EXPORT`):
    - Set an atomic `g_shuttingDown = true`.
    - Snapshot handles/host outside `g_stateMx` and call `MhwRng_HostUnsubscribeEvent` / `MhwRng_HostUnregisterService` (or rely on automatic `plugin_host` cleanup + lease draining), reset state under `g_stateMx`, and null `g_host`.
 
-### Consuming `"mhw.world"` & Companion Helpers Safely
-- **Always use `MhwRngServiceGuard<MhwWorldApi>`** (or `MhwWorld_TryGetState`, `MhwWorld_TryDisplayPopup`, `MhwWorld_TryFormatSummary` helpers in `mhw_world_api.h`) instead of caching raw service pointers. Guards acquire an atomic reference-counted lease that keeps the provider DLL mapped until the guard exits scope and cleanly return `false` if `mhw_world.dll` is unloaded.
+### Consuming `"mhw.world"`, `"mhw.thk"`, `"mhw.crit"` & Companion Helpers Safely
+- **Always use `MhwRngServiceGuard<T>`** (or the inline `MhwWorld_Try*`, `MhwThk_Try*`, `MhwCrit_Try*` helpers in `mhw_world_api.h`, `mhw_thk_api.h`, `mhw_crit_api.h`) instead of caching raw service pointers. Guards acquire an atomic reference-counted lease that keeps the provider DLL mapped until the guard exits scope and cleanly return `false` if the provider DLL (`mhw_world.dll`, `rng_thk.dll`, `rng_crit.dll`) is unloaded.
+- **Companion Service APIs (`mhw_thk_api.h` & `mhw_crit_api.h`, v1)**:
+  - `"mhw.thk"` (`MhwThkServiceApi`): `GetTotalDecisions()`, `GetConfigSnapshot(...)` (exports active preset name, 64-hex SHA-256, sorted disabled tags, raw preset body, and canonical custom `rule`/`seq` commands), `ApplyConfig(...)` (atomic in-memory apply without touching `thk_presets/*.txt`), plus `structSize`-gated `CaptureRuntimeBlob` / `RestoreRuntimeBlob` (`kMhwThkServiceApiRuntimeBlobSize`).
+  - `"mhw.crit"` (`MhwCritServiceApi`): `GetTotalHits()`, `GetConfigSnapshot(...)` (exports canonical `modeCmd` across all 8 modes and `rateStr`), `ApplyConfig(...)` (atomic quiet apply), plus `structSize`-gated `CaptureRuntimeBlob` / `RestoreRuntimeBlob` (`kMhwCritServiceApiRuntimeBlobSize`).
+- **World Baseline Re-Anchoring (`mhw_world_api.h`)**: `MhwWorld_TrySyncBaseline(host, outState)` (`structSize`-gated via `kMhwWorldApiSyncBaselineSize`) silently re-anchors `mhw_world`'s cached baseline to live game RAM without incrementing `sessionGen` or emitting `mhw.world.*` transition events — required for TAS rewind/savestate engines immediately after RAM writeback so rewinding `questElapsedTicks` > 60 frames does not trigger a false `mhw.world.quest_enter` reset.
 - **Never hold `g_stateMx`** when acquiring a service lease or calling `MhwRng_HostEmitEvent`.
 - **Companion Math & 15.23 Headers**: Use `mhw_rng_math.h` (`FractionToOpenSafeU32`, `PercentToOpenSafeU32`, `RandRangeToSafeU32`, `TryReadPodSEH`, `DeriveMhwXorshift128`) and `mhw_1523_world.h` (`kRvaSPlayer`, `kRvaSQuest`, `kOffEnemyMonsterId`, `TryGetLocalPlayerSEH`) instead of duplicating bit math and singleton offsets.
+
+### SDK v3.7 TLS Fast-Bypass & Deterministic `StateBlob` Snapshot/Restore
+`MhwRngHostApi` appends 2 ABI-safe v3.7 functions (`kMhwRngApiVersion` remains `3`). Always invoke them via the `structSize`-guarded inline wrappers in `include/mhw_rng_api.h` so your plugin degrades cleanly on pre-v3.7 kernels:
+- `MhwRng_HostPushThreadFastBypass(host)` / `MhwRng_HostPopThreadFastBypass(host)` (C exports `MhwRng_PushThreadFastBypass()` / `MhwRng_PopThreadFastBypass()`): nestable per-thread fast-path bypass scoped strictly to the **`MtRandom` family (`sourceKind = 1..6`)**.
+  - Private `MtRandom` instances step their own 4 words inline; global `MtRandom::sInstance` redirects to a thread-local Xorshift128 buffer (`g_tlsFastPrng[4]`) and is **never** mutated.
+  - Zero locks, zero atomics, zero slot lookups, and zero observer callbacks during bypassed `MtRandom` calls (ideal for high-frequency VFX/worker simulation or TAS fast-forward/isolated passes).
+  - Secondary RNG sources (`sourceKind = 7..11`: `std::_Random_device`, `mt19937_envelope_range`, `mt19937_heap_init`, `mt19937_heap_draw`, `CRT_rand`) remain intercepted as normal.
+- **`StateBlob` Deterministic Snapshot & Restore**:
+  - `host->CaptureStateBlob(outBuf, bufCap)` / `host->RestoreStateBlob(buf, bufSize)` (C exports `MhwRng_CaptureStateBlob` / `MhwRng_RestoreStateBlob`): captures and atomically restores `'MRSS'` v2 binary blobs (backwards-compatible with v1) containing `masterSeed`, `epoch`, all active `(RVA, CondID)` slots, and the 512-entry private `MtRandom` instance-tag table (`g_instanceTags`), verified by CRC32.
+  - Pair kernel `RestoreStateBlob` with `MhwWorld_TrySyncBaseline` and optional `MhwThk_TryRestoreRuntimeBlob` / `MhwCrit_TryRestoreRuntimeBlob` (and check `MhwThk_HasRuntimeBlobApi` / `MhwCrit_HasRuntimeBlobApi` / `MhwWorld_HasSyncBaseline`) for full deterministic TAS rewind.
 
 ### SDK v3.6 Random Seed, Quest Auto-Reseed & Deterministic Replay Suppression
 `MhwRngHostApi` appends 5 ABI-safe v3.6 functions (`kMhwRngApiVersion` remains `3`). Always invoke them via the `structSize`-guarded inline wrappers in `include/mhw_rng_api.h` so your plugin degrades cleanly on older v3.5 kernels:
