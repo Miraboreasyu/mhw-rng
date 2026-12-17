@@ -23,4 +23,8 @@
 - **Original `winmm.dll` SHA256**: `0B0780C757EBE2D2EA25B43EFC5E9063C1FF47174201E819585F413CD2DA4BFD`
 - **Patched `winmm.dll` SHA256**: `64DAAE7CC00EC2ADA0113EDEE1B95A551383968212E4C2E85EFFFFB8402CED34`
 
-使用时将本目录下的 `winmm.dll` 复制到游戏根目录（与 `MonsterHunterWorld.exe` 同级，覆盖原有 SharpPluginLoader 的 `winmm.dll` 即可）。若未使用 SharpPluginLoader，则无需放置此文件。
+使用前提：目标机器已安装与此补丁匹配的 SharpPluginLoader，且游戏根目录原本就有 SPL 的 `winmm.dll`。将本 DLL 放在游戏根目录会覆盖该代理；它不是 MIRA 的依赖，也不是 Stracker's Loader 的替代品。没有 SPL、SPL 版本不匹配、或安装了其它 `winmm.dll` 代理时，不要安装本文件。若缺少 SPL 自带的 `nativePC/plugins/CSharp/Loader` 文件或兼容 .NET Runtime，本补丁不会补齐这些组件，SPL 自身可能无法完成初始化。
+
+如果此前使用旧版 MIRA 发布包并把此代理解压到 Stracker-only 安装，请先退出游戏并从游戏根目录移除这个旧的 MIRA 附带 `winmm.dll`，再安装不含该代理的标准 MIRA 包；不要删除由其它 Mod/加载器提供且仍在使用的代理文件。
+
+常规 MIRA release zip 默认不包含此 DLL，避免 Stracker-only 玩家意外覆盖/引入 `winmm.dll` 代理。仅在确认目标安装使用兼容 SPL 时，才通过 `python tools/package_release.py --include-spl-winmm --out <zip路径>` 生成附带补丁 DLL 的包。普通 `--check` 只校验 MIRA runtime 文件；需要校验 SPL 变体时使用 `--check --include-spl-winmm`。

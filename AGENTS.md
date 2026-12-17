@@ -20,9 +20,9 @@ This file is the cold-start manual for any AI harness or contributor maintaining
    - Never commit `build/`, `dist/`, `.hotload/`, `*.dll` build outputs, or test scratch files (exception: [`patches/spl/winmm.dll`](patches/spl/winmm.dll)).
    - Never put local file-scheme URIs or machine-local drive paths in public repo files or docs. Keep `git config --local user.name` / `user.email` set to the anonymous project identity when committing/pushing.
    - If modifying both a submodule under `plugins/<name>/` and the root repo, commit & push the **submodule first**, then commit the updated gitlink in the root repo.
-3. **Mandatory Release Package Rules ([`tools/package_release.py`](tools/package_release.py))**:
+3. **Release Package Rules ([`tools/package_release.py`](tools/package_release.py))**:
    - Release zips contain **only files loaded by the game** — NEVER include `README`, `LICENSE`, screenshots, source files, or changelogs inside a release zip.
-   - Every release zip MUST bundle the patched SharpPluginLoader [`patches/spl/winmm.dll`](patches/spl/winmm.dll) (`SHA256: 64DAAE7CC00EC2ADA0113EDEE1B95A551383968212E4C2E85EFFFFB8402CED34`) at zip root alongside `nativePC\plugins\...`. See [patches/spl/README.md](patches/spl/README.md).
+   - Standard MIRA release zips MUST NOT bundle the optional patched SharpPluginLoader [`patches/spl/winmm.dll`](patches/spl/winmm.dll), because it replaces a game-root proxy and is unsafe for Stracker-only/other-proxy installs. Include it only for a release explicitly targeting compatible SPL via `--include-spl-winmm`; retain the SHA256 guard (`64DAAE7CC00EC2ADA0113EDEE1B95A551383968212E4C2E85EFFFFB8402CED34`). See [patches/spl/README.md](patches/spl/README.md).
 
 ---
 
@@ -54,7 +54,7 @@ sync_plugin_sdks.bat && build.bat
 set MHW_TEXT_BIN=<path-to-text_1523.bin>
 run_tests.bat
 
-:: 3. Validate release payload (11/11 files + patched winmm.dll SHA256 guard)
+:: 3. Validate standard MIRA payload (10 files); use --include-spl-winmm for the optional SPL package
 python tools/package_release.py --check
 
 :: 4. Build clean release zip (only game-loaded binaries/INI/preset)

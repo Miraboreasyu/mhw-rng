@@ -39,9 +39,9 @@ When maintaining `dllmain.cpp`, `console_core.cpp`, or `console_overlay.cpp`, pr
 2. **Inline CJK IME Support**:
    - `ConsoleWndProc` intercepts `WM_IME_STARTCOMPOSITION`, `WM_IME_COMPOSITION` (`GCS_COMPSTR`, `GCS_CURSORPOS`, `GCS_RESULTSTR`), `WM_IME_ENDCOMPOSITION`, and `WM_IME_NOTIFY` (`IMN_OPENCANDIDATE`, `IMN_CHANGECANDIDATE`, `IMN_CLOSECANDIDATE`, `IMN_SETOPENSTATUS`).
    - Do **not** let `WM_IME_SETCONTEXT` suppress candidate state needed by custom composition, and always update `ImmSetCompositionWindow` via `console_overlay::GetInputCaretClientPos` so the OS IME anchors near the terminal prompt.
-3. **Why [`patches/spl/winmm.dll`](../patches/spl/winmm.dll) Is Mandatory**:
+3. **Optional SPL Patch [`patches/spl/winmm.dll`](../patches/spl/winmm.dll)**:
    - Unpatched SharpPluginLoader `winmm.dll` re-subclasses `GWLP_WNDPROC` during DXGI `ResizeBuffers` (e.g. Return-to-Title or fullscreen switch) whenever another mod (`mhw_rng.dll`, overlay mods) sits ahead of it in the chain, creating a circular `m_origWndProc` loop that freezes both vanilla chat IME and terminal keyboard/IME input.
-   - Our patched `winmm.dll` (`SHA256: 64DAAE7CC00EC2ADA0113EDEE1B95A551383968212E4C2E85EFFFFB8402CED34`) guards `SetWindowLongPtrW` so `m_origWndProc` is only set once. See [`patches/spl/README.md`](../patches/spl/README.md).
+   - The patched DLL (`SHA256: 64DAAE7CC00EC2ADA0113EDEE1B95A551383968212E4C2E85EFFFFB8402CED34`) guards `SetWindowLongPtrW` so `m_origWndProc` is only set once. Install it only when the target already uses a compatible SPL proxy; standard MIRA packages omit it. See [`patches/spl/README.md`](../patches/spl/README.md).
 
 ---
 
@@ -104,6 +104,6 @@ run_tests.bat --filter sdk_v37_fastbypass
 Before cutting a release zip or pushing changes:
 1. Run `sync_plugin_sdks.bat && build.bat` -> verify `ALL BUILDS SUCCEEDED`.
 2. Run `run_tests.bat` -> confirm `Shadow-copy loaded 7 official modules` and `ALL MICROKERNEL v3.7 & OFFICIAL PLUGIN AUDIT TESTS PASSED`.
-3. Run `python tools/package_release.py --check` -> verify `11/11 release payload entries` AND `patches/spl/winmm.dll` SHA256 (`64DAAE7CC00EC2ADA0113EDEE1B95A551383968212E4C2E85EFFFFB8402CED34`).
+3. Run `python tools/package_release.py --check` -> verify the 10 standard MIRA runtime entries. For an SPL-specific package, also pass `--include-spl-winmm` and verify its SHA256 (`64DAAE7CC00EC2ADA0113EDEE1B95A551383968212E4C2E85EFFFFB8402CED34`).
 4. Scan tracked docs and scripts to ensure **0** local file-scheme URIs or drive-letter paths.
-5. Run `python tools/package_release.py --out dist\mhw_rng-15.23.zip` -> confirm the zip contains **only** `winmm.dll`, `nativePC/plugins/mhw_rng.dll`, `nativePC/plugins/mhw_rng.ini`, `nativePC/plugins/mhw_rng/mhw_world.dll`, the 6 `nativePC/plugins/mhw_rng/rng_*.dll` binaries, and `thk_presets/fatalis_p1_nasty.txt`.
+5. Run `python tools/package_release.py --out dist\mhw_rng-15.23.zip` -> confirm the zip contains only the 10 standard MIRA runtime files. For a separately targeted compatible SPL install, add `--include-spl-winmm` and verify the optional root `winmm.dll` checksum; do not distribute that variant as the standard MIRA package.

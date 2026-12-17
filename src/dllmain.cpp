@@ -137,6 +137,7 @@ bool                        g_loggedNoWpDelivery   = false;
 wchar_t                     g_pendingHighSurrogate = 0;
 thread_local std::uintptr_t tls_activeSChat    = 0;
 thread_local bool           tls_inChatCmd      = false;
+thread_local bool           tls_forceChatFeedback = false;
 
 struct AsyncChatItem {
     char text[256]{};
@@ -185,7 +186,7 @@ bool TryPostChatSystemNoticeSEH(const char* utf8Text, bool forceGameChat = false
 
 void PostChatSystemNoticeSEH(const char* utf8Text) noexcept {
     console::PushOutputLine(utf8Text);
-    (void)TryPostChatSystemNoticeSEH(utf8Text);
+    (void)TryPostChatSystemNoticeSEH(utf8Text, tls_forceChatFeedback);
 }
 
 bool IsPlayerInSceneSEH(std::uintptr_t exeBase) noexcept {
@@ -275,8 +276,8 @@ void PushAsyncChatRing(const char* utf8Text, bool forceGameChat) noexcept {
 void EnqueueAsyncChat(const char* utf8Text) noexcept {
     if (!utf8Text || utf8Text[0] == '\0') return;
     console::PushOutputLine(utf8Text);
-    if (!g_cfg.showChatFeedback) return;
-    PushAsyncChatRing(utf8Text, false);
+    if (!g_cfg.showChatFeedback && !tls_forceChatFeedback) return;
+    PushAsyncChatRing(utf8Text, tls_forceChatFeedback);
 }
 
 void EnqueueForcedAsyncChat(const char* utf8Text) noexcept {
@@ -363,6 +364,8 @@ bool InvokeChatCommandSEH(const char* rawMsg, bool requirePrefix) noexcept {
     __try {
         return InvokeChatCommandCpp(rawMsg, requirePrefix);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
+        app::Log("ui: caught SEH exception (code=0x%08lX) while executing chat command",
+                 static_cast<unsigned long>(::GetExceptionCode()));
         return false;
     }
 }
@@ -397,18 +400,36 @@ void __fastcall Hook_ChatDispatch(std::uintptr_t sChat,
 
     if (hasLocalText && !tls_inChatCmd) {
         tls_inChatCmd = true;
+        const bool prevForceChatFeedback = tls_forceChatFeedback;
+        tls_forceChatFeedback = true;
         const std::uintptr_t prevSChat = tls_activeSChat;
         tls_activeSChat = sChat;
         const bool ok = InvokeChatCommandSEH(msgBuf, true);
         tls_activeSChat = prevSChat;
+        tls_forceChatFeedback = prevForceChatFeedback;
         tls_inChatCmd = false;
-        if (!ok) {
-            app::Log("ui: caught SEH exception while executing chat command '%s'", msgBuf);
+        if (msgBuf[0] == '$') {
+            app::Log("ui: chat command '%s' handled=%d", msgBuf, ok ? 1 : 0);
         }
         if (g_asyncChatPending.load(std::memory_order_acquire) != 0U) {
+            tls_forceChatFeedback = true;
             DrainAsyncChatOnMainThread(sChat, 8U);
+            tls_forceChatFeedback = prevForceChatFeedback;
         }
     }
+}
+
+bool IsConsoleToggleKey(WPARAM wParam, LPARAM lParam) noexcept {
+    const int vk = static_cast<int>(wParam);
+    if (g_cfg.vkToggleConsole == 0 || vk == g_cfg.vkToggleConsole) return vk == g_cfg.vkToggleConsole;
+    if (g_cfg.vkToggleConsole != VK_OEM_3) return false;
+
+    const UINT scan = (static_cast<ULONG_PTR>(lParam) >> 16U) & 0xFFU;
+    const bool isExtended = ((lParam & (1LL << 24)) != 0);
+    if (!isExtended && scan == 0x29U) return true;
+    const DWORD tid = g_wndTid.load(std::memory_order_acquire);
+    const HKL layout = tid != 0U ? ::GetKeyboardLayout(tid) : ::GetKeyboardLayout(0U);
+    return layout != nullptr && ::MapVirtualKeyExW(scan, MAPVK_VSC_TO_VK_EX, layout) == VK_OEM_3;
 }
 
 LRESULT CALLBACK RngKeyboardProc(int code, WPARAM wParam, LPARAM lParam);
@@ -419,10 +440,13 @@ void ReassertKbHookOnWindowThread() noexcept {
     if (!g_reassertKbHookPending.exchange(false, std::memory_order_acq_rel)) return;
 
     HHOOK oldHook = g_kbHook;
-    HHOOK newHook = ::SetWindowsHookExW(WH_KEYBOARD, RngKeyboardProc, g_selfModule, tid);
+    HHOOK newHook = ::SetWindowsHookExW(WH_KEYBOARD, RngKeyboardProc, nullptr, tid);
     if (newHook) {
         g_kbHook = newHook;
         if (oldHook) ::UnhookWindowsHookEx(oldHook);
+    } else {
+        app::Log("input: failed to reassert WH_KEYBOARD hook tid=%lu error=%lu",
+                 tid, static_cast<unsigned long>(::GetLastError()));
     }
 }
 
@@ -1113,6 +1137,9 @@ void EnsureWndProcSubclassOnWindowThread() noexcept {
         char origDesc[160]{};
         FormatModuleOffset(reinterpret_cast<const void*>(prev), origDesc, sizeof(origDesc));
         app::Log("init: installed console WndProc subclass on hwnd=%p (orig=%s)", hwnd, origDesc);
+    } else if (!prev && ::GetLastError() != ERROR_SUCCESS) {
+        app::Log("console-ime: SetWindowLongPtrW(GWLP_WNDPROC) failed hwnd=%p error=%lu",
+                 hwnd, static_cast<unsigned long>(::GetLastError()));
     }
 }
 
@@ -1161,7 +1188,7 @@ LRESULT CALLBACK RngKeyboardProc(int code, WPARAM wParam, LPARAM lParam) {
         const bool wasDownPrev = ((lParam & (1LL << 30)) != 0);
         const int  vk          = static_cast<int>(wParam);
 
-        if (g_cfg.consoleEnabled && g_cfg.vkToggleConsole != 0 && vk == g_cfg.vkToggleConsole) {
+        if (g_cfg.consoleEnabled && g_cfg.vkToggleConsole != 0 && IsConsoleToggleKey(wParam, lParam)) {
             if (console::IsOpen() || !IsGameTextInputActive(g_exeBase)) {
                 if (isKeyDown && !wasDownPrev) {
                     const bool opened = console::ToggleOpen();
@@ -1238,6 +1265,58 @@ HWND GetSwapWindowSEH(std::uintptr_t d3dRender) noexcept {
     }
 }
 
+bool InstallWindowInputHooks(HWND hwnd, DWORD wndTid) noexcept {
+    DWORD ownerPid = 0U;
+    if (!hwnd || !::IsWindow(hwnd) || wndTid == 0U ||
+        ::GetWindowThreadProcessId(hwnd, &ownerPid) != wndTid || ownerPid != ::GetCurrentProcessId()) {
+        app::Log("input: refusing hooks for invalid/non-game window hwnd=%p tid=%lu pid=%lu",
+                 hwnd, wndTid, ownerPid);
+        return false;
+    }
+
+    HHOOK kbHook = ::SetWindowsHookExW(WH_KEYBOARD, RngKeyboardProc, nullptr, wndTid);
+    if (!kbHook) {
+        app::Log("input: SetWindowsHookExW(WH_KEYBOARD) failed hwnd=%p tid=%lu error=%lu",
+                 hwnd, wndTid, static_cast<unsigned long>(::GetLastError()));
+        return false;
+    }
+
+    HHOOK getMsgHook = nullptr;
+    if (g_cfg.consoleEnabled) {
+        getMsgHook = ::SetWindowsHookExW(WH_GETMESSAGE, RngGetMsgProc, nullptr, wndTid);
+        if (!getMsgHook) {
+            const DWORD err = ::GetLastError();
+            ::UnhookWindowsHookEx(kbHook);
+            app::Log("input: SetWindowsHookExW(WH_GETMESSAGE) failed hwnd=%p tid=%lu error=%lu",
+                     hwnd, wndTid, static_cast<unsigned long>(err));
+            return false;
+        }
+    }
+
+    g_kbHook    = kbHook;
+    g_getMsgHook = getMsgHook;
+    if (hwnd) g_gameHwnd.store(hwnd, std::memory_order_release);
+    g_wndTid.store(wndTid, std::memory_order_release);
+    g_kbHookInstalled.store(true, std::memory_order_release);
+    app::Log("init: window input hooks installed after orig present (hwnd=%p, tid=%lu, kb=%p, getmsg=%p)",
+             hwnd, wndTid, kbHook, getMsgHook);
+    return true;
+}
+
+bool g_overlayFaulted = false;
+
+void InvokeOverlayOnPresentSEH(std::uintptr_t exeBase, std::uintptr_t d3dRender) noexcept {
+    if (g_overlayFaulted) return;
+    __try {
+        console_overlay::OnPresent(exeBase, d3dRender);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_overlayFaulted = true;
+        app::Log("present: overlay disabled after SEH fault (code=0x%08lX, d3dRender=%p)",
+                 static_cast<unsigned long>(::GetExceptionCode()),
+                 reinterpret_cast<void*>(d3dRender));
+    }
+}
+
 std::uint64_t __fastcall Hook_Present(std::uintptr_t d3dRender,
                                       std::uint64_t a2,
                                       std::uint64_t a3,
@@ -1246,7 +1325,7 @@ std::uint64_t __fastcall Hook_Present(std::uintptr_t d3dRender,
         if (g_cfg.consoleEnabled) {
             DrainConsoleCommandsOnMainThread(0);
         }
-        console_overlay::OnPresent(g_exeBase, d3dRender);
+        InvokeOverlayOnPresentSEH(g_exeBase, d3dRender);
     }
 
     const auto orig = reinterpret_cast<D3DPresentFn>(
@@ -1259,17 +1338,28 @@ std::uint64_t __fastcall Hook_Present(std::uintptr_t d3dRender,
     if (wantInputHooks && !g_kbHookInstalled.load(std::memory_order_acquire)) {
         if (g_presentHookFrames.fetch_add(1U, std::memory_order_relaxed) + 1U >= 10U) {
             const HWND hwnd = GetSwapWindowSEH(d3dRender);
-            DWORD wndTid = hwnd ? ::GetWindowThreadProcessId(hwnd, nullptr) : 0U;
-            if (wndTid == 0U) wndTid = ::GetCurrentThreadId();
-            if (!g_kbHookInstalled.exchange(true, std::memory_order_acq_rel)) {
-                if (hwnd) g_gameHwnd.store(hwnd, std::memory_order_release);
-                g_wndTid.store(wndTid, std::memory_order_release);
-                g_kbHook = ::SetWindowsHookExW(WH_KEYBOARD, RngKeyboardProc, g_selfModule, wndTid);
-                if (g_cfg.consoleEnabled) {
-                    g_getMsgHook = ::SetWindowsHookExW(WH_GETMESSAGE, RngGetMsgProc, g_selfModule, wndTid);
+            DWORD ownerPid = 0U;
+            const DWORD wndTid = hwnd && ::IsWindow(hwnd)
+                                     ? ::GetWindowThreadProcessId(hwnd, &ownerPid)
+                                     : 0U;
+            if (!g_kbHookInstalled.load(std::memory_order_acquire)) {
+                if (hwnd && wndTid != 0U && ownerPid == ::GetCurrentProcessId()) {
+                    static std::atomic<bool> g_kbHookInstalling{false};
+                    if (!g_kbHookInstalling.exchange(true, std::memory_order_acq_rel)) {
+                        if (!g_kbHookInstalled.load(std::memory_order_acquire) &&
+                            !InstallWindowInputHooks(hwnd, wndTid)) {
+                            g_presentHookFrames.store(0U, std::memory_order_relaxed);
+                        }
+                        g_kbHookInstalling.store(false, std::memory_order_release);
+                    }
+                } else {
+                    const std::uint32_t frames = g_presentHookFrames.load(std::memory_order_relaxed);
+                    if (frames >= 600U) {
+                        app::Log("input: waiting for game swapchain HWND (hwnd=%p tid=%lu pid=%lu)",
+                                 hwnd, wndTid, ownerPid);
+                        g_presentHookFrames.store(0U, std::memory_order_relaxed);
+                    }
                 }
-                app::Log("init: window input hooks installed after orig present (hwnd=%p, tid=%lu, kb=%p, getmsg=%p)",
-                         hwnd, wndTid, g_kbHook, g_getMsgHook);
             }
         }
     } else if (g_cfg.consoleEnabled && (g_presentHookFrames.fetch_add(1U, std::memory_order_relaxed) % 60U) == 0U) {
@@ -1284,16 +1374,44 @@ std::uint64_t __fastcall Hook_Present(std::uintptr_t d3dRender,
     return ret;
 }
 
-bool GetModuleSpan(HMODULE mod, std::uintptr_t& outBase, std::uintptr_t& outEnd) noexcept {
+bool GetModuleSpan(HMODULE mod,
+                   std::uintptr_t& outBase,
+                   std::uintptr_t& outEnd,
+                   std::uint32_t* outTimeStamp = nullptr,
+                   std::uint32_t* outSizeOfImage = nullptr) noexcept {
     if (!mod) return false;
-    const auto base = reinterpret_cast<std::uintptr_t>(mod);
-    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
-    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
-    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
-    if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
-    outBase = base;
-    outEnd  = base + nt->OptionalHeader.SizeOfImage;
-    return true;
+    __try {
+        const auto base = reinterpret_cast<std::uintptr_t>(mod);
+        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+        if (dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
+        const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+        if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
+        outBase = base;
+        outEnd  = base + nt->OptionalHeader.SizeOfImage;
+        if (outTimeStamp)   *outTimeStamp   = nt->FileHeader.TimeDateStamp;
+        if (outSizeOfImage) *outSizeOfImage = nt->OptionalHeader.SizeOfImage;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void FormatSiteBytesSEH(std::uintptr_t site, char* outBuf, std::size_t cap) noexcept {
+    if (!outBuf || cap == 0U) return;
+    std::uint8_t b[8]{};
+    bool ok = false;
+    __try {
+        std::memcpy(b, reinterpret_cast<const void*>(site), sizeof(b));
+        ok = true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        ok = false;
+    }
+    if (!ok) {
+        std::snprintf(outBuf, cap, "<unreadable>");
+        return;
+    }
+    std::snprintf(outBuf, cap, "%02X %02X %02X %02X %02X %02X %02X %02X",
+                  b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
 }
 
 bool IsSiteReady(std::uintptr_t site, const std::uint8_t* expected, std::size_t len) noexcept {
@@ -1304,6 +1422,10 @@ bool IsSiteReady(std::uintptr_t site, const std::uint8_t* expected, std::size_t 
         // so encrypted SteamStub garbage bytes starting with 0xE9 cannot produce a false positive.
         if (p[0] == 0xE9) {
             return (len <= 5U) || (std::memcmp(p + 5U, expected + 5U, len - 5U) == 0);
+        }
+        // Match hook.cpp's FF 25 RIP-relative indirect jump chaining for 5-byte hook sites.
+        if (len == 5U && p[0] == 0xFF && p[1] == 0x25) {
+            return true;
         }
         return false;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -1325,22 +1447,33 @@ bool TryInstallCoreRngHooks(HMODULE exe, std::uintptr_t& outBase, std::uintptr_t
     std::uintptr_t base = 0, end = 0;
     if (!GetModuleSpan(exe, base, end)) return false;
 
-    // Require all 5 core MtRandom sites + sChat::DispatchChatEntry to be unpacked before touching .text
+    // Require all 5 core MtRandom sites (32 verified 15.23 bytes) to be unpacked before touching .text.
+    // Do NOT gate Phase 1 on shared UI sites like sChat::DispatchChatEntry so a third-party non-E9 chat hook
+    // can never deadlock the microkernel, sub-plugins, or overlay console.
     if (!IsSiteReady(base + mhw::kRvaMtRandomNrand,       mhw::kPrologueMtRandomNrand,       sizeof(mhw::kPrologueMtRandomNrand)) ||
         !IsSiteReady(base + mhw::kRvaMtRandomCtorSeed,    mhw::kPrologueMtRandomCtorSeed,    sizeof(mhw::kPrologueMtRandomCtorSeed)) ||
         !IsSiteReady(base + mhw::kRvaMtRandomCtorDefault, mhw::kPrologueMtRandomCtorDefault, sizeof(mhw::kPrologueMtRandomCtorDefault)) ||
         !IsSiteReady(base + mhw::kRvaMtRandomSrand,       mhw::kPrologueMtRandomSrand,       sizeof(mhw::kPrologueMtRandomSrand)) ||
-        !IsSiteReady(base + mhw::kRvaMtRandomSphere,      mhw::kPrologueMtRandomSphere,      sizeof(mhw::kPrologueMtRandomSphere)) ||
-        !IsSiteReady(base + mhw::kRvaSChatDispatchEntry,  mhw::kPrologueSChatDispatch,       sizeof(mhw::kPrologueSChatDispatch))) {
+        !IsSiteReady(base + mhw::kRvaMtRandomSphere,      mhw::kPrologueMtRandomSphere,      sizeof(mhw::kPrologueMtRandomSphere))) {
         return false;
     }
 
+    const ULONGLONG arenaT0 = ::GetTickCount64();
     if (!hook::InitArena(base, end)) {
-        app::Log("init: error - failed to allocate W^X trampoline arena near %p", reinterpret_cast<void*>(base));
+        app::Log("init: error - failed to allocate W^X trampoline arena near %p (%llu ms)",
+                 reinterpret_cast<void*>(base),
+                 static_cast<unsigned long long>(::GetTickCount64() - arenaT0));
         return false;
     }
+    app::Log("init: W^X trampoline arena ready @ %p (%llu ms)",
+             reinterpret_cast<void*>(hook::ArenaBase()),
+             static_cast<unsigned long long>(::GetTickCount64() - arenaT0));
 
-    rng::Init(base, end, g_cfg);
+    static bool rngInitialized = false;
+    if (!rngInitialized) {
+        rng::Init(base, end, g_cfg);
+        rngInitialized = true;
+    }
 
     struct HookSpec {
         const char*         name;
@@ -1399,7 +1532,6 @@ bool TryInstallCoreRngHooks(HMODULE exe, std::uintptr_t& outBase, std::uintptr_t
     // Initialize Console Core, Plugin Host & auto-load sub-plugins BEFORE activating UI hooks
     console::Init(&g_cfg);
     peer_beacon::Init(g_cfg.checkEnabled, g_cfg.selfCheckEnabled, &EnqueueForcedAsyncChat);
-    audio_mark::Init();
     plugin_host::Init(base, end, app::SubPluginDirectory(), &PostChatSystemNoticeSEH, &EnqueueAsyncChat);
     cmd_router::Init(&g_cfg, &PostChatSystemNoticeSEH);
     std::size_t loadedPlugins = 0U;
@@ -1547,7 +1679,7 @@ void InstallSKeyboardMoveHookWithRetry(std::uintptr_t base, const char* tag) {
              tag, reinterpret_cast<void*>(kbSite), errBuf[0] ? errBuf : "unknown");
 }
 
-DWORD WINAPI InitWorker(LPVOID) {
+DWORD InitWorkerBody() {
     app::InitLog();
     g_cfg = app::LoadConfig();
     app::SetLanguage(g_cfg.language.c_str());
@@ -1558,7 +1690,14 @@ DWORD WINAPI InitWorker(LPVOID) {
 
     HMODULE exe = ::GetModuleHandleW(L"MonsterHunterWorld.exe");
     if (!exe) exe = ::GetModuleHandleW(nullptr);
-    app::Log("init: MonsterHunterWorld.exe base = %p", exe);
+    std::uintptr_t initBase = 0, initEnd = 0;
+    std::uint32_t exeTs = 0U, exeSoi = 0U;
+    if (GetModuleSpan(exe, initBase, initEnd, &exeTs, &exeSoi)) {
+        app::Log("init: MonsterHunterWorld.exe base = %p (SizeOfImage=0x%X, TimeDateStamp=0x%08X)",
+                 exe, exeSoi, exeTs);
+    } else {
+        app::Log("init: MonsterHunterWorld.exe base = %p (GetModuleSpan failed!)", exe);
+    }
     if (!exe) return 1;
 
     // Phase 1: Install all 10 core RNG hooks + auto-load sub-plugins immediately on unpack
@@ -1568,6 +1707,31 @@ DWORD WINAPI InitWorker(LPVOID) {
         if (TryInstallCoreRngHooks(exe, base, end)) {
             coreReady = true;
             break;
+        }
+        if ((attempt % 100) == 0) {
+            std::uintptr_t probeBase = 0, probeEnd = 0;
+            if (GetModuleSpan(exe, probeBase, probeEnd)) {
+                const bool rNrand   = IsSiteReady(probeBase + mhw::kRvaMtRandomNrand,       mhw::kPrologueMtRandomNrand,       sizeof(mhw::kPrologueMtRandomNrand));
+                const bool rSeed    = IsSiteReady(probeBase + mhw::kRvaMtRandomCtorSeed,    mhw::kPrologueMtRandomCtorSeed,    sizeof(mhw::kPrologueMtRandomCtorSeed));
+                const bool rDef     = IsSiteReady(probeBase + mhw::kRvaMtRandomCtorDefault, mhw::kPrologueMtRandomCtorDefault, sizeof(mhw::kPrologueMtRandomCtorDefault));
+                const bool rSrand   = IsSiteReady(probeBase + mhw::kRvaMtRandomSrand,       mhw::kPrologueMtRandomSrand,       sizeof(mhw::kPrologueMtRandomSrand));
+                const bool rSphere  = IsSiteReady(probeBase + mhw::kRvaMtRandomSphere,      mhw::kPrologueMtRandomSphere,      sizeof(mhw::kPrologueMtRandomSphere));
+                const bool rChat    = IsSiteReady(probeBase + mhw::kRvaSChatDispatchEntry,  mhw::kPrologueSChatDispatch,       sizeof(mhw::kPrologueSChatDispatch));
+                char nrandHex[32]{}, chatHex[32]{};
+                FormatSiteBytesSEH(probeBase + mhw::kRvaMtRandomNrand,      nrandHex, sizeof(nrandHex));
+                FormatSiteBytesSEH(probeBase + mhw::kRvaSChatDispatchEntry, chatHex,  sizeof(chatHex));
+                app::Log("init: waiting for 15.23 sites (attempt=%d nrand=%d[%s] seed=%d default=%d srand=%d sphere=%d chat=%d[%s] arena=%p)",
+                         attempt,
+                         rNrand ? 1 : 0, nrandHex,
+                         rSeed ? 1 : 0,
+                         rDef ? 1 : 0,
+                         rSrand ? 1 : 0,
+                         rSphere ? 1 : 0,
+                         rChat ? 1 : 0, chatHex,
+                         reinterpret_cast<void*>(hook::ArenaBase()));
+            } else {
+                app::Log("init: waiting for 15.23 sites (attempt=%d GetModuleSpan failed)", attempt);
+            }
         }
         ::Sleep(50);
     }
@@ -1619,22 +1783,34 @@ DWORD WINAPI InitWorker(LPVOID) {
             ::Sleep(100);
         }
         if (g_detaching.load(std::memory_order_acquire)) return 0;
-        if (g_chatRelay != 0 && hook::WasUnchainedOverwrite5(chatSite, g_chatRelay, mhw::kPrologueSChatDispatch)) {
+        if (g_chatRelay == 0) {
+            app::Log("chat: no active relay after initialization; retrying installation");
+            InstallChatHookWithRetry(base, "chat-retry");
+        } else if (hook::WasUnchainedOverwrite5(chatSite, g_chatRelay, mhw::kPrologueSChatDispatch)) {
             app::Log("chat: detected unchained overwrite at %p, re-chaining...",
                      reinterpret_cast<void*>(chatSite));
             InstallChatHookWithRetry(base, "chat-rechain");
         }
-        if (g_chatMoveRelay != 0 && hook::WasUnchainedOverwrite5(moveSite, g_chatMoveRelay, mhw::kPrologueSChatMove)) {
+        if (g_chatMoveRelay == 0) {
+            app::Log("chat: sChat::move has no active relay after initialization; retrying installation");
+            InstallSChatMoveHookWithRetry(base, "chatmove-retry");
+        } else if (hook::WasUnchainedOverwrite5(moveSite, g_chatMoveRelay, mhw::kPrologueSChatMove)) {
             app::Log("chat: detected unchained overwrite at sChat::move %p, re-chaining...",
                      reinterpret_cast<void*>(moveSite));
             InstallSChatMoveHookWithRetry(base, "chatmove-rechain");
         }
-        if (g_kbMoveRelay != 0 && hook::WasUnchainedOverwrite5(kbSite, g_kbMoveRelay, mhw::kPrologueSKeyboardMove)) {
+        if (g_kbMoveRelay == 0) {
+            app::Log("input: sKeyboard::move has no active relay after initialization; retrying installation");
+            InstallSKeyboardMoveHookWithRetry(base, "kb-retry");
+        } else if (hook::WasUnchainedOverwrite5(kbSite, g_kbMoveRelay, mhw::kPrologueSKeyboardMove)) {
             app::Log("input: detected unchained overwrite at sKeyboard::move %p, re-chaining...",
                      reinterpret_cast<void*>(kbSite));
             InstallSKeyboardMoveHookWithRetry(base, "kb-rechain");
         }
-        if (g_presentRelay != 0 && hook::WasUnchainedOverwrite5(presSite, g_presentRelay, mhw::kPrologueD3DPresent)) {
+        if (g_presentRelay == 0) {
+            app::Log("present: no active relay after initialization; retrying installation");
+            InstallPresentHookWithRetry(base, "present-retry");
+        } else if (hook::WasUnchainedOverwrite5(presSite, g_presentRelay, mhw::kPrologueD3DPresent)) {
             app::Log("present: detected unchained overwrite at D3DPresent %p, re-chaining...",
                      reinterpret_cast<void*>(presSite));
             InstallPresentHookWithRetry(base, "present-rechain");
@@ -1648,7 +1824,29 @@ DWORD WINAPI InitWorker(LPVOID) {
             ::Sleep(200);
         }
     }
+    app::Log("audio: initializing optional WASAPI post-pass after chat/input/render hooks");
+    audio_mark::Init();
     return 0;
+}
+
+DWORD RunInitWorkerCpp() noexcept {
+    try {
+        return InitWorkerBody();
+    } catch (...) {
+        app::Log("init: unhandled C++ exception escaped background initializer; later phases were skipped");
+        return ERROR_UNHANDLED_EXCEPTION;
+    }
+}
+
+DWORD WINAPI InitWorker(LPVOID) {
+    __try {
+        return RunInitWorkerCpp();
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        const DWORD code = ::GetExceptionCode();
+        app::Log("init: unhandled SEH exception (code=0x%08lX) escaped background initializer",
+                 static_cast<unsigned long>(code));
+        return code;
+    }
 }
 
 } // namespace
@@ -1661,6 +1859,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved) {
         HANDLE th = ::CreateThread(nullptr, 0, InitWorker, nullptr, 0, nullptr);
         if (th) ::CloseHandle(th);
     } else if (reason == DLL_PROCESS_DETACH && reserved == nullptr) {
+        app::Log("init: DllMain(DLL_PROCESS_DETACH) unloading mhw_rng.dll");
         g_detaching.store(true, std::memory_order_release);
         SyncConsoleMouseStateSEH(g_exeBase, false, g_mouseOverrideApplied, g_savedForceCursor, g_savedOverlayActive);
         if (g_wndProcInstalled && g_subclassedHwnd && ::IsWindow(g_subclassedHwnd) && g_origWndProc &&

@@ -27,7 +27,7 @@ struct Config {
     bool                           masterSeedRandom  = false;
     bool                           autoReseedOnQuest = false;
     bool                           consoleEnabled    = true;
-    bool                           showChatFeedback = false;
+    bool                           showChatFeedback = true;
     bool                           checkEnabled     = true;
     bool                           selfCheckEnabled = false;
     std::string                    chatPrefix       = "$rng";
@@ -40,7 +40,11 @@ struct Config {
 };
 
 const std::string& DllDirectory();
+const std::string& DllDirectoryAnsi();
 const std::string& SubPluginDirectory();
+std::wstring      Utf8ToWide(const std::string& text);
+std::string       WideToUtf8(const std::wstring& text);
+std::string       WideToAnsiPath(const std::wstring& text);
 std::string        IniPath();
 
 void        InitLog();

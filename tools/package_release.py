@@ -1,7 +1,8 @@
 """Release archive packager for MIRA (mhw_rng).
 
-Produces a clean game-loadable release zip containing only runtime files
-(root patched SharpPluginLoader `winmm.dll` + `nativePC/plugins/...`).
+Produces a clean game-loadable release zip containing MIRA runtime files.
+SharpPluginLoader's patched winmm.dll is opt-in because it replaces a game-root
+proxy DLL and must not be installed on Stracker-only setups.
 """
 
 from __future__ import annotations
@@ -18,7 +19,6 @@ EXPECTED_PATCHED_WINMM_SHA256 = (
 
 # (archive_rel_path, repo_rel_path)
 RELEASE_FILES: tuple[tuple[str, str], ...] = (
-    ("winmm.dll", "patches/spl/winmm.dll"),
     ("nativePC/plugins/mhw_rng.dll", "build/mhw_rng.dll"),
     ("nativePC/plugins/mhw_rng.ini", "mhw_rng.ini"),
     ("nativePC/plugins/mhw_rng/mhw_world.dll", "build/mhw_rng/mhw_world.dll"),
@@ -34,6 +34,8 @@ RELEASE_FILES: tuple[tuple[str, str], ...] = (
     ),
 )
 
+SPL_WINMM_FILE = ("winmm.dll", "patches/spl/winmm.dll")
+
 
 def sha256_file(path: Path) -> str:
     h = hashlib.sha256()
@@ -46,10 +48,13 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest().upper()
 
 
-def verify_inputs(repo_root: Path) -> list[tuple[str, Path, str]]:
+def verify_inputs(
+    repo_root: Path, include_spl_winmm: bool = False
+) -> list[tuple[str, Path, str]]:
     resolved: list[tuple[str, Path, str]] = []
     missing: list[Path] = []
-    for arc_path, rel_src in RELEASE_FILES:
+    release_files = RELEASE_FILES + ((SPL_WINMM_FILE,) if include_spl_winmm else ())
+    for arc_path, rel_src in release_files:
         src = repo_root / rel_src
         if not src.is_file():
             missing.append(src)
@@ -97,20 +102,28 @@ def main() -> int:
         type=Path,
         help="Output zip path (required unless --check is specified).",
     )
+    parser.add_argument(
+        "--include-spl-winmm",
+        action="store_true",
+        help=(
+            "Include the patched SharpPluginLoader winmm.dll. Only use this "
+            "when the target install already uses a compatible SharpPluginLoader."
+        ),
+    )
     args = parser.parse_args()
 
     if not args.check and args.out is None:
         parser.error("Specify either --check or --out <zip_path>.")
 
     repo_root = Path(__file__).resolve().parent.parent
-    items = verify_inputs(repo_root)
+    items = verify_inputs(repo_root, include_spl_winmm=args.include_spl_winmm)
 
     for arc_path, src_path, digest in items:
         size = src_path.stat().st_size
         print(f"  [OK] {arc_path:<58} {size:>8} B  {digest[:16]}...")
 
     if args.check:
-        print(f"Verified {len(items)}/{len(RELEASE_FILES)} release payload entries.")
+        print(f"Verified {len(items)} release payload entries.")
         return 0
 
     out_path = args.out.resolve()

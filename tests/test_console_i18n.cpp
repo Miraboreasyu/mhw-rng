@@ -90,7 +90,8 @@ bool RunSuite_CmdRouter(TestEnv& env) {
         std::string origIniContent;
         {
             FILE* fOld = nullptr;
-            if (fopen_s(&fOld, testIniPath.c_str(), "rb") == 0 && fOld) {
+            const std::wstring wIni = app::Utf8ToWide(testIniPath);
+            if (_wfopen_s(&fOld, wIni.c_str(), L"rb") == 0 && fOld) {
                 hadOrigIni = true;
                 char buf[4096]{};
                 std::size_t n = 0;
@@ -101,7 +102,8 @@ bool RunSuite_CmdRouter(TestEnv& env) {
 
         auto writeTextFile = [](const std::string& p, const std::string& body) -> bool {
             FILE* f = nullptr;
-            if (fopen_s(&f, p.c_str(), "wb") != 0 || !f) return false;
+            const std::wstring wp = app::Utf8ToWide(p);
+            if (_wfopen_s(&f, wp.c_str(), L"wb") != 0 || !f) return false;
             std::fwrite(body.data(), 1, body.size(), f);
             std::fclose(f);
             return true;
@@ -191,12 +193,12 @@ bool RunSuite_CmdRouter(TestEnv& env) {
             return false;
         }
 
-        ::DeleteFileA(autoExecFile.c_str());
-        ::DeleteFileA(longExecFile.c_str());
-        ::DeleteFileA(subExecFile.c_str());
-        ::DeleteFileA(loopExecFile.c_str());
+        ::DeleteFileW(app::Utf8ToWide(autoExecFile).c_str());
+        ::DeleteFileW(app::Utf8ToWide(longExecFile).c_str());
+        ::DeleteFileW(app::Utf8ToWide(subExecFile).c_str());
+        ::DeleteFileW(app::Utf8ToWide(loopExecFile).c_str());
         if (hadOrigIni) writeTextFile(testIniPath, origIniContent);
-        else ::DeleteFileA(testIniPath.c_str());
+        else ::DeleteFileW(app::Utf8ToWide(testIniPath).c_str());
         cmd_router::ResetSnapshots();
         host->ClearAllRules();
         MhwRng_SetMasterSeed(20261122ULL, true);
@@ -915,7 +917,8 @@ bool RunSuite_SdkV36Seed(TestEnv& env) {
         std::string origIniContent;
         {
             FILE* fOld = nullptr;
-            if (fopen_s(&fOld, testIniPath.c_str(), "rb") == 0 && fOld) {
+            const std::wstring wIni = app::Utf8ToWide(testIniPath);
+            if (_wfopen_s(&fOld, wIni.c_str(), L"rb") == 0 && fOld) {
                 hadOrigIni = true;
                 char buf[4096]{};
                 std::size_t n = 0U;
@@ -925,7 +928,8 @@ bool RunSuite_SdkV36Seed(TestEnv& env) {
         }
         auto writeFile = [](const std::string& p, const std::string& body) -> bool {
             FILE* f = nullptr;
-            if (fopen_s(&f, p.c_str(), "wb") != 0 || !f) return false;
+            const std::wstring wp = app::Utf8ToWide(p);
+            if (_wfopen_s(&f, wp.c_str(), L"wb") != 0 || !f) return false;
             std::fwrite(body.data(), 1, body.size(), f);
             std::fclose(f);
             return true;
@@ -934,7 +938,7 @@ bool RunSuite_SdkV36Seed(TestEnv& env) {
             if (hadOrigIni) {
                 writeFile(testIniPath, origIniContent);
             } else {
-                ::DeleteFileA(testIniPath.c_str());
+                ::DeleteFileW(app::Utf8ToWide(testIniPath).c_str());
             }
         };
 

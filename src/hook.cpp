@@ -80,7 +80,8 @@ std::uintptr_t TryAllocRegionAt(std::uintptr_t addr,
 
 std::uintptr_t ReserveNearRegion(std::uintptr_t minAddr,
                                  std::uintptr_t maxAddr,
-                                 std::uintptr_t anchor,
+                                 std::uintptr_t anchorUp,
+                                 std::uintptr_t anchorDown,
                                  std::size_t allocSize,
                                  bool commitImmediately) noexcept {
     if (allocSize == 0 || maxAddr <= minAddr + allocSize) return 0;
@@ -94,15 +95,45 @@ std::uintptr_t ReserveNearRegion(std::uintptr_t minAddr,
     minAddr = (std::max<std::uintptr_t>)(minAddr, (std::max<std::uintptr_t>)(gran, sysLo));
     maxAddr = (std::min<std::uintptr_t>)(maxAddr, sysHi);
     if (maxAddr <= minAddr + allocSize) return 0;
-    if (anchor < minAddr) anchor = minAddr;
-    if (anchor > maxAddr) anchor = maxAddr;
+    if (anchorUp < minAddr) anchorUp = minAddr;
+    if (anchorUp > maxAddr) anchorUp = maxAddr;
+    if (anchorDown < minAddr) anchorDown = minAddr;
+    if (anchorDown > maxAddr) anchorDown = maxAddr;
 
     const DWORD allocType = commitImmediately ? (MEM_RESERVE | MEM_COMMIT) : MEM_RESERVE;
     const DWORD prot      = commitImmediately ? PAGE_READWRITE : PAGE_NOACCESS;
 
-    // 1. Scan downward from anchor using VirtualQuery (no arbitrary low iter cap under heavy VAD fragmentation)
-    std::uintptr_t cur = anchor;
-    for (int iter = 0; iter < 1000000 && cur > minAddr; ++iter) {
+    // 1. Scan upward from anchorUp (typically exeEnd) first: immediately hits free VA above
+    //    MonsterHunterWorld.exe (~1-2ms) without walking fragmented sub-4GB/anti-tamper VADs below exeBase.
+    std::uintptr_t cur = (anchorUp + gran - 1ULL) & ~(gran - 1ULL);
+    if (cur < minAddr) cur = (minAddr + gran - 1ULL) & ~(gran - 1ULL);
+    for (int iter = 0; iter < 65536 && cur + allocSize <= maxAddr; ++iter) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (::VirtualQuery(reinterpret_cast<LPCVOID>(cur), &mbi, sizeof(mbi)) == 0) {
+            break;
+        }
+        const auto regBase = reinterpret_cast<std::uintptr_t>(mbi.BaseAddress);
+        const auto regEnd  = regBase + mbi.RegionSize;
+        if (mbi.State == MEM_FREE) {
+            const std::uintptr_t lo = (std::max)(minAddr, regBase);
+            const std::uintptr_t hi = (std::min)(maxAddr, regEnd);
+            std::uintptr_t cand = (lo + gran - 1ULL) & ~(gran - 1ULL);
+            for (int tries = 0; tries < 64 && cand + allocSize <= hi; ++tries) {
+                if (std::uintptr_t p = TryAllocRegionAt(cand, allocSize, allocType, prot)) {
+                    return p;
+                }
+                cand += gran;
+            }
+        }
+        if (regEnd <= cur || regEnd >= maxAddr) break;
+        const std::uintptr_t next = (regEnd + gran - 1ULL) & ~(gran - 1ULL);
+        if (next <= cur || next >= maxAddr) break;
+        cur = next;
+    }
+
+    // 2. Scan downward from anchorDown (typically exeBase) on granularity-aligned boundaries.
+    cur = anchorDown & ~(gran - 1ULL);
+    for (int iter = 0; iter < 65536 && cur > minAddr; ++iter) {
         MEMORY_BASIC_INFORMATION mbi{};
         if (::VirtualQuery(reinterpret_cast<LPCVOID>(cur - 1U), &mbi, sizeof(mbi)) == 0) {
             break;
@@ -114,7 +145,7 @@ std::uintptr_t ReserveNearRegion(std::uintptr_t minAddr,
             const std::uintptr_t hi = (std::min)(cur, regEnd);
             if (hi >= lo + allocSize) {
                 std::uintptr_t cand = (hi - allocSize) & ~(gran - 1ULL);
-                for (int tries = 0; tries < 4096 && cand >= lo; ++tries) {
+                for (int tries = 0; tries < 64 && cand >= lo; ++tries) {
                     if (cand + allocSize <= hi) {
                         if (std::uintptr_t p = TryAllocRegionAt(cand, allocSize, allocType, prot)) {
                             return p;
@@ -126,31 +157,9 @@ std::uintptr_t ReserveNearRegion(std::uintptr_t minAddr,
             }
         }
         if (regBase <= minAddr || regBase >= cur) break;
-        cur = regBase;
-    }
-
-    // 2. Scan upward from anchor using VirtualQuery
-    cur = anchor;
-    for (int iter = 0; iter < 1000000 && cur + allocSize <= maxAddr; ++iter) {
-        MEMORY_BASIC_INFORMATION mbi{};
-        if (::VirtualQuery(reinterpret_cast<LPCVOID>(cur), &mbi, sizeof(mbi)) == 0) {
-            break;
-        }
-        const auto regBase = reinterpret_cast<std::uintptr_t>(mbi.BaseAddress);
-        const auto regEnd  = regBase + mbi.RegionSize;
-        if (mbi.State == MEM_FREE) {
-            const std::uintptr_t lo = (std::max)(minAddr, regBase);
-            const std::uintptr_t hi = (std::min)(maxAddr, regEnd);
-            std::uintptr_t cand = (lo + gran - 1ULL) & ~(gran - 1ULL);
-            for (int tries = 0; tries < 4096 && cand + allocSize <= hi; ++tries) {
-                if (std::uintptr_t p = TryAllocRegionAt(cand, allocSize, allocType, prot)) {
-                    return p;
-                }
-                cand += gran;
-            }
-        }
-        if (regEnd <= cur || regEnd >= maxAddr) break;
-        cur = regEnd;
+        const std::uintptr_t next = regBase & ~(gran - 1ULL);
+        if (next <= minAddr || next >= cur) break;
+        cur = next;
     }
 
     // 3. Fallback: let the OS pick unaligned/sub-granularity free slots and validate [minAddr, maxAddr)
@@ -362,7 +371,7 @@ bool InitArena(std::uintptr_t lo, std::uintptr_t hi) {
     const std::uintptr_t minAddr = (hi > 0x7E000000ULL) ? (hi - 0x7E000000ULL) : 0x10000ULL;
     const std::uintptr_t maxAddr = lo + 0x7E000000ULL;
     const std::uintptr_t reserve = ReserveNearRegion(
-        minAddr, maxAddr, lo, kArenaReserveSize, /*commitImmediately=*/false);
+        minAddr, maxAddr, hi, lo, kArenaReserveSize, /*commitImmediately=*/false);
     if (!reserve) return false;
 
     void* page0 = ::VirtualAlloc(reinterpret_cast<void*>(reserve), kCodePageSize,
@@ -497,7 +506,9 @@ bool InstallStandaloneDetour5(std::uintptr_t site,
     } else {
         const std::uintptr_t minAddr = (site > 0x7E000000ULL) ? (site - 0x7E000000ULL) : 0x10000ULL;
         const std::uintptr_t maxAddr = site + 0x7E000000ULL;
-        page = ReserveNearRegion(minAddr, maxAddr, site, kCodePageSize, /*commitImmediately=*/true);
+        const std::uintptr_t upAnchor = (g_moduleHigh > site && g_moduleHigh < maxAddr) ? g_moduleHigh : site;
+        const std::uintptr_t dnAnchor = (g_moduleLow != 0 && g_moduleLow < site && g_moduleLow > minAddr) ? g_moduleLow : site;
+        page = ReserveNearRegion(minAddr, maxAddr, upAnchor, dnAnchor, kCodePageSize, /*commitImmediately=*/true);
     }
     if (!page) {
         setErr("alloc-near-failed");

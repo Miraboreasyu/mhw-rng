@@ -76,7 +76,7 @@ flowchart LR
 
 5. **插件介入流水线、游戏内终端与画面/音频自适应适配**
    - 支持 Push 模式条件切换（`SetActiveCondition`）、同 RVA 最多 8 个回调按 `priority` 排序的 Pre/Post Hook 链、`FilterVanilla` 原版结果后置过滤/钳位、`FilterSlot` 条件组、全局通配观测器、`sChat::move` 主线程异步聊天队列、内核生命周期事件广播、`[a-z_]` 插件短名规范校验与冲突自动后缀，以及标准化的 `SelectText` / `Register*I18n` 多语言表与 `RegisterSubcommandCompleter` 多级补全。
-   - 内置游戏内 D3D11/D3D12（SDR / HDR10 / scRGB）**命令行终端叠加层**（默认快捷键 `` ` `` / `~`）：支持 UTF-8 `libreadline` 行编辑、完整中文 / CJK 输入法组字与内联候选条显示、历史记录与 `Ctrl+R` 反向搜索、多级动态 `Tab` 补全、鼠标拖拽/双击选词/三击选行与剪贴板复制；默认关闭原版聊天框回显（可通过 `$rng chat on|off` 切换）以免刷屏。
+   - 内置游戏内 D3D11/D3D12（SDR / HDR10 / scRGB）**命令行终端叠加层**（默认快捷键 `` ` `` / `~`）：支持 UTF-8 `libreadline` 行编辑、完整中文 / CJK 输入法组字与内联候选条显示、历史记录与 `Ctrl+R` 反向搜索、多级动态 `Tab` 补全、鼠标拖拽/双击选词/三击选行与剪贴板复制；原版聊天框回显默认开启，确保 `$rng` 命令有可见结果，可通过 `$rng chat on|off` 切换主动通知回显。
    - 内置辅助会话同步、叠加层后处理、WASAPI 音频后处理管线（支持 Float32/Int16 零扰动空闲直通）与 `uMhGUI::moveAfter` 超宽屏 HUD 布局自适应挂钩。
 
 ---
@@ -99,7 +99,7 @@ flowchart LR
 
 1. **前置**：确保已安装 [Stracker's Loader](https://www.nexusmods.com/monsterhunterworld/mods/1982)。
 2. **部署**：将构建产物或发布文件按如下结构放入游戏目录：
-   - **（若使用 SharpPluginLoader，随发布包强制携带）** 游戏根目录 `winmm.dll`（取自 [patches/spl/winmm.dll](patches/spl/winmm.dll)，SHA256：`64DAAE7CC00EC2ADA0113EDEE1B95A551383968212E4C2E85EFFFFB8402CED34`，已打最小补丁，用于避免回标题 `ResizeBuffers` 重挂窗口过程成环导致输入法与按键输入失效，详见 [SPL 补丁说明](patches/spl/README.md)）
+   - **（仅使用兼容 SharpPluginLoader 时可选）** 游戏根目录 `winmm.dll`：可选使用 [补丁版](patches/spl/winmm.dll)（SHA256：`64DAAE7CC00EC2ADA0113EDEE1B95A551383968212E4C2E85EFFFFB8402CED34`）修复 SPL 与 Overlay 共存时返回标题后的 WndProc 重挂问题。此文件会替换 SPL 的 `winmm.dll` 代理；Stracker-only 或其它代理配置不要安装，详见 [SPL 补丁说明](patches/spl/README.md)。
    - `nativePC\plugins\mhw_rng.dll`
    - `nativePC\plugins\mhw_rng.ini`
    - `nativePC\plugins\mhw_rng\mhw_world.dll`、`rng_size.dll`、`rng_endemic.dll`、`rng_thk.dll`、`rng_steam.dll`、`rng_crit.dll`、`rng_inspector.dll`
@@ -205,7 +205,7 @@ git clone --recursive https://github.com/Miraboreasyu/mhw-rng.git
 
 - **全量构建**：执行 [`build.bat`](build.bat)，同步全部子模块 SDK 头文件并编译产出 `build\mhw_rng.dll`、`build\mhw_rng\mhw_world.dll`、`build\mhw_rng\rng_*.dll` 与 `build\mhw_rng\thk_presets\fatalis_p1_nasty.txt`。
 - **脱机回归测试**：执行 [`run_tests.bat`](run_tests.bat)（需通过参数或环境变量 `MHW_TEXT_BIN` 指定解壳后的 15.23 `.text` 段文件 `text_1523.bin`），在真实游戏机器码上验证 10 处 W^X Hook、8 线程隔离、`mhw_world.dll`、全部 6 个官方插件与 **Test 1–29**（含 SDK v3.6 熵种子/自动换种、v3.7 TLS fast-bypass / O(1) 实例标签 / 64 分片追踪、伴生服务与 `StateBlob` 还原）。
-- **发布打包**：执行 `python tools/package_release.py --out <zip路径>`（或 `--check` 预检），自动将强制携带的补丁版 `winmm.dll`（[patches/spl/winmm.dll](patches/spl/winmm.dll)）与 `build\` 的 10 个运行时文件打入纯净发布包（共 11 项，不含源码与说明文档）。
+- **发布打包**：执行 `python tools/package_release.py --out <zip路径>`（或 `--check` 预检）打包 10 个 MIRA 运行时文件；仅当目标玩家已安装兼容 SPL 时，额外指定 `--include-spl-winmm` 附带代理补丁（共 11 项）。
 
 ### 4. 技术文档导航
 

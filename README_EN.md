@@ -76,7 +76,7 @@ flowchart LR
 
 5. **Plugin Arbitration Pipeline, In-Game Terminal & Audio/HUD Post-Passes**
    - Push-mode condition switching (`SetActiveCondition`), prioritized multi-plugin Hook chains (up to 8 hooks per RVA), `FilterVanilla` / `FilterSlot` post-draw & slot-filtered hooks, global wildcard observers, main-thread async chat queueing via `sChat::move`, lifecycle broadcasts, `[a-z_]` `shortName` validation with collision auto-suffixing, standardized `SelectText` / `Register*I18n` localization, and `RegisterSubcommandCompleter` multi-level completion.
-   - Built-in D3D11/D3D12 (SDR / HDR10 / scRGB) **in-game overlay terminal window** (default hotkey `` ` `` / `~`) featuring UTF-8 `libreadline` editing, Chinese/CJK IME composition & inline candidate strip rendering, history + `Ctrl+R`, dynamic multi-level plugin `Tab` completion, mouse drag / double-click word / triple-click line selection & clipboard copy, and default-muted native chat echo (`$rng chat on|off`).
+   - Built-in D3D11/D3D12 (SDR / HDR10 / scRGB) **in-game overlay terminal window** (default hotkey `` ` `` / `~`) featuring UTF-8 `libreadline` editing, Chinese/CJK IME composition & inline candidate strip rendering, history + `Ctrl+R`, dynamic multi-level plugin `Tab` completion, mouse drag / double-click word / triple-click line selection & clipboard copy, and enabled native chat feedback by default (`$rng chat on|off` toggles proactive notification echo; chat-entered command results remain visible).
    - Built-in auxiliary session state sync, overlay post-pass, WASAPI COM VTable audio post-pass (Float32/Int16, bit-exact idle bypass), and `uMhGUI::moveAfter` ultrawide HUD layout adaptation hook.
 
 ---
@@ -99,7 +99,7 @@ Plugins placed in `nativePC\plugins\mhw_rng\*.dll` are loaded through shadow cop
 
 1. **Prerequisite**: Install [Stracker's Loader](https://www.nexusmods.com/monsterhunterworld/mods/1982).
 2. **Deploy files** under the game directory:
-   - **(Mandatory when using SharpPluginLoader / bundled in every release zip)** Game root `winmm.dll` from [patches/spl/winmm.dll](patches/spl/winmm.dll) (`SHA256: 64DAAE7CC00EC2ADA0113EDEE1B95A551383968212E4C2E85EFFFFB8402CED34`, minimal WndProc re-subclass fix preventing post-return-to-title input/IME lockups when SPL coexists with overlay mods; see [SPL patch notes](patches/spl/README.md))
+   - **(Optional, only for a compatible SharpPluginLoader installation)** Game-root `winmm.dll` from [patches/spl/winmm.dll](patches/spl/winmm.dll) (`SHA256: 64DAAE7CC00EC2ADA0113EDEE1B95A551383968212E4C2E85EFFFFB8402CED34`) fixes SPL WndProc re-subclassing with overlays. It replaces SPL's proxy; do not install on Stracker-only setups or over another proxy. See [SPL patch notes](patches/spl/README.md).
    - `nativePC\plugins\mhw_rng.dll`
    - `nativePC\plugins\mhw_rng.ini`
    - `nativePC\plugins\mhw_rng\mhw_world.dll`, `rng_size.dll`, `rng_endemic.dll`, `rng_thk.dll`, `rng_steam.dll`, `rng_crit.dll`, `rng_inspector.dll`
@@ -205,7 +205,7 @@ git clone --recursive https://github.com/Miraboreasyu/mhw-rng.git
 
 - **Build all modules**: run [`build.bat`](build.bat) to sync plugin SDK headers and build `build\mhw_rng.dll`, `build\mhw_rng\mhw_world.dll`, `build\mhw_rng\rng_*.dll`, and `build\mhw_rng\thk_presets\fatalis_p1_nasty.txt`.
 - **Run offline tests**: run [`run_tests.bat`](run_tests.bat) (requires an unpacked 15.23 `.text` dump `text_1523.bin` via CLI argument or `MHW_TEXT_BIN`) to exercise all 10 W^X hooks, 8-thread isolation, `mhw_world.dll`, all 6 official plugins, and **Tests 1–29** (SDK v3.6 entropy/auto-reseed, SDK v3.7 TLS fast-bypass, `O(1)` instance tags, 64-shard tracking, companion services, and `StateBlob` snapshot/restore) against real machine code.
-- **Package release zip**: run `python tools/package_release.py --out <zip_path>` (or `--check` to validate) to build a clean release archive bundling the mandatory patched `winmm.dll` ([patches/spl/winmm.dll](patches/spl/winmm.dll)) with the 10 runtime `nativePC\plugins\...` files (11 total).
+- **Package release zip**: run `python tools/package_release.py --out <zip_path>` (or `--check`) for the 10 MIRA runtime files. Add `--include-spl-winmm` only for a release explicitly targeting a compatible SharpPluginLoader installation.
 
 ### 4. Documentation Index
 

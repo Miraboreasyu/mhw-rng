@@ -6,6 +6,7 @@
 #endif
 #include "console_core.h"
 #include "command_router.h"
+#include "log_config.h"
 #include "mhw_rng_api.h"
 #include "plugin_host.h"
 #include "rng_engine.h"
@@ -318,13 +319,14 @@ void AddCandidateUnique(std::vector<std::string>& out, const std::string& cand) 
 void ScanDirectoryFiles(const std::string& dir, const char* pattern, bool stripExt,
                         bool stripRngPrefix, std::vector<std::string>& out) {
     if (dir.empty()) return;
-    WIN32_FIND_DATAA fd{};
     const std::string search = dir + "\\" + pattern;
-    HANDLE h = ::FindFirstFileA(search.c_str(), &fd);
+    const std::wstring searchWide = app::Utf8ToWide(search);
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = ::FindFirstFileW(searchWide.c_str(), &fd);
     if (h == INVALID_HANDLE_VALUE) return;
     do {
         if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) continue;
-        std::string name(fd.cFileName);
+        std::string name = app::WideToUtf8(fd.cFileName);
         if (stripExt) {
             const std::size_t dot = name.find_last_of('.');
             if (dot != std::string::npos) name.resize(dot);
@@ -341,7 +343,7 @@ void ScanDirectoryFiles(const std::string& dir, const char* pattern, bool stripE
             }
         }
         AddCandidateUnique(out, name);
-    } while (::FindNextFileA(h, &fd));
+    } while (::FindNextFileW(h, &fd));
     ::FindClose(h);
 }
 

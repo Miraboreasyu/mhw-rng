@@ -101,8 +101,9 @@ void FormatKernelModeShort(const MhwRngSlotSnapshot& s, char* outBuf, std::size_
     }
 }
 
-bool FileExistsNormal(const std::string& path) noexcept {
-    const DWORD attr = ::GetFileAttributesA(path.c_str());
+bool FileExistsNormal(const std::string& path) {
+    const std::wstring widePath = app::Utf8ToWide(path);
+    const DWORD attr = ::GetFileAttributesW(widePath.c_str());
     return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
 }
 
@@ -1104,7 +1105,8 @@ bool ExecuteScriptFile(const std::string& fileArg, bool isAutoExec, bool quiet, 
     }
 
     FILE* f = nullptr;
-    fopen_s(&f, resolved.c_str(), "r");
+    const std::wstring widePath = app::Utf8ToWide(resolved);
+    _wfopen_s(&f, widePath.c_str(), L"r");
     if (!f) {
         if (!isAutoExec && !quiet) {
             NotifyChatFmt(en ? "[RNG] exec failed: cannot open `%s`"

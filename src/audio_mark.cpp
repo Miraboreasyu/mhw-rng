@@ -1,5 +1,7 @@
 #include "audio_mark.h"
 
+#include "log_config.h"
+
 #include <windows.h>
 #include <audioclient.h>
 #include <ksmedia.h>
@@ -542,24 +544,28 @@ void Init() noexcept {
     HRESULT hr = ::CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
                                     __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&pEnum));
     if (FAILED(hr) || !pEnum) {
+        app::Log("audio: CoCreateInstance(MMDeviceEnumerator) unavailable hr=0x%08lX", static_cast<unsigned long>(hr));
         releaseDummy();
         return;
     }
 
     hr = pEnum->GetDefaultAudioEndpoint(eRender, eConsole, &pDev);
     if (FAILED(hr) || !pDev) {
+        app::Log("audio: no default render endpoint hr=0x%08lX", static_cast<unsigned long>(hr));
         releaseDummy();
         return;
     }
 
     hr = pDev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&pClient));
     if (FAILED(hr) || !pClient) {
+        app::Log("audio: IAudioClient activation failed hr=0x%08lX", static_cast<unsigned long>(hr));
         releaseDummy();
         return;
     }
 
     hr = pClient->GetMixFormat(&pMixFmt);
     if (FAILED(hr) || !pMixFmt) {
+        app::Log("audio: GetMixFormat failed hr=0x%08lX", static_cast<unsigned long>(hr));
         releaseDummy();
         return;
     }
@@ -571,12 +577,14 @@ void Init() noexcept {
 
     hr = pClient->Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 500000LL, 0, pMixFmt, nullptr);
     if (FAILED(hr)) {
+        app::Log("audio: IAudioClient::Initialize failed hr=0x%08lX", static_cast<unsigned long>(hr));
         releaseDummy();
         return;
     }
 
     hr = pClient->GetService(__uuidof(IAudioRenderClient), reinterpret_cast<void**>(&pRender));
     if (FAILED(hr) || !pRender) {
+        app::Log("audio: IAudioRenderClient service unavailable hr=0x%08lX", static_cast<unsigned long>(hr));
         releaseDummy();
         return;
     }
@@ -586,6 +594,7 @@ void Init() noexcept {
     void** renderVft = *reinterpret_cast<void***>(pRender);
 
     if (!clientVft || !renderVft) {
+        app::Log("audio: invalid COM vtable while installing post-pass");
         releaseDummy();
         return;
     }
@@ -596,6 +605,7 @@ void Init() noexcept {
     void* origRelBuf = renderVft[4];
 
     if (origGetBuf == reinterpret_cast<void*>(&Hook_IAudioRenderClient_GetBuffer)) {
+        app::Log("audio: render vtable already hooked by this module");
         releaseDummy();
         return;
     }
@@ -614,6 +624,7 @@ void Init() noexcept {
         PatchVftSlot(renderVft, 4U,  reinterpret_cast<void*>(&Hook_IAudioRenderClient_ReleaseBuffer), nullptr);
 
     if (!okPatch) {
+        app::Log("audio: failed to patch WASAPI vtables; audio post-pass disabled");
         RestoreVftSlot(clientVft, 3U,  reinterpret_cast<void*>(&Hook_IAudioClient_Initialize), origInit);
         RestoreVftSlot(clientVft, 14U, reinterpret_cast<void*>(&Hook_IAudioClient_GetService), origGetSvc);
         RestoreVftSlot(renderVft, 3U,  reinterpret_cast<void*>(&Hook_IAudioRenderClient_GetBuffer), origGetBuf);

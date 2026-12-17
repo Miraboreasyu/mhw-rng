@@ -15,6 +15,7 @@ namespace {
 FILE*                      g_logFile = nullptr;
 std::mutex                 g_logMx;
 std::string                g_dllDir;
+std::string                g_dllDirAnsi;
 std::string                g_subPluginDir;
 std::once_flag             g_dirOnce;
 std::mutex                 g_langMx;
@@ -27,14 +28,20 @@ extern "C" IMAGE_DOS_HEADER __ImageBase;
 
 void EnsureDirsInitialized() {
     std::call_once(g_dirOnce, []() {
-        char buf[MAX_PATH]{};
-        const DWORD n = ::GetModuleFileNameA(reinterpret_cast<HMODULE>(&__ImageBase), buf, MAX_PATH);
-        if (n == 0 || n >= MAX_PATH) {
+        std::wstring buf(32768U, L'\0');
+        const DWORD n = ::GetModuleFileNameW(reinterpret_cast<HMODULE>(&__ImageBase), buf.data(),
+                                             static_cast<DWORD>(buf.size()));
+        if (n == 0 || n >= buf.size()) {
             g_dllDir = ".";
+            g_dllDirAnsi = ".";
         } else {
-            std::string p(buf, n);
-            const std::size_t slash = p.find_last_of("\\/");
-            g_dllDir = (slash == std::string::npos) ? "." : p.substr(0, slash);
+            buf.resize(n);
+            const std::size_t slash = buf.find_last_of(L"\\/");
+            const std::wstring dir = (slash == std::wstring::npos) ? L"." : buf.substr(0, slash);
+            g_dllDir = WideToUtf8(dir);
+            if (g_dllDir.empty()) g_dllDir = ".";
+            g_dllDirAnsi = WideToAnsiPath(dir);
+            if (g_dllDirAnsi.empty()) g_dllDirAnsi = g_dllDir;
         }
         g_subPluginDir = g_dllDir + "\\mhw_rng";
     });
@@ -158,9 +165,92 @@ bool ParseRawSlotRuleValue(const std::string& rhsRaw, RawSlotRuleConfig& ioRule)
 
 } // namespace
 
+std::wstring Utf8ToWide(const std::string& text) {
+    if (text.empty()) return {};
+    int length = ::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+                                       text.data(), static_cast<int>(text.size()), nullptr, 0);
+    if (length > 0) {
+        std::wstring result(static_cast<std::size_t>(length), L'\0');
+        if (::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(),
+                                  static_cast<int>(text.size()), result.data(), length) == length) {
+            return result;
+        }
+    }
+    length = ::MultiByteToWideChar(CP_ACP, 0U, text.data(), static_cast<int>(text.size()), nullptr, 0);
+    if (length <= 0) return {};
+    std::wstring result(static_cast<std::size_t>(length), L'\0');
+    if (::MultiByteToWideChar(CP_ACP, 0U, text.data(),
+                              static_cast<int>(text.size()), result.data(), length) != length) {
+        return {};
+    }
+    return result;
+}
+
+std::string WideToUtf8(const std::wstring& text) {
+    if (text.empty()) return {};
+    const int length = ::WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
+                                              text.data(), static_cast<int>(text.size()), nullptr, 0,
+                                              nullptr, nullptr);
+    if (length <= 0) return {};
+    std::string result(static_cast<std::size_t>(length), '\0');
+    if (::WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text.data(),
+                              static_cast<int>(text.size()), result.data(), length,
+                              nullptr, nullptr) != length) {
+        return {};
+    }
+    return result;
+}
+
+std::string WideToAnsiPath(const std::wstring& text) {
+    if (text.empty()) return {};
+    auto tryAcp = [](const std::wstring& w, bool& usedDefault) -> std::string {
+        usedDefault = false;
+        BOOL defFlag = FALSE;
+        const int len = ::WideCharToMultiByte(CP_ACP, WC_NO_BEST_FIT_CHARS,
+                                              w.data(), static_cast<int>(w.size()), nullptr, 0,
+                                              nullptr, &defFlag);
+        if (len <= 0) {
+            usedDefault = true;
+            return {};
+        }
+        std::string out(static_cast<std::size_t>(len), '\0');
+        defFlag = FALSE;
+        if (::WideCharToMultiByte(CP_ACP, WC_NO_BEST_FIT_CHARS,
+                                  w.data(), static_cast<int>(w.size()), out.data(), len,
+                                  nullptr, &defFlag) != len) {
+            usedDefault = true;
+            return {};
+        }
+        usedDefault = (defFlag != FALSE);
+        return out;
+    };
+
+    bool usedDefault = false;
+    std::string acp = tryAcp(text, usedDefault);
+    if (!acp.empty() && !usedDefault) return acp;
+
+    const DWORD shortLen = ::GetShortPathNameW(text.c_str(), nullptr, 0U);
+    if (shortLen > 1U && shortLen <= 32768U) {
+        std::wstring shortBuf(shortLen, L'\0');
+        const DWORD written = ::GetShortPathNameW(text.c_str(), shortBuf.data(), shortLen);
+        if (written > 0U && written < shortLen) {
+            shortBuf.resize(written);
+            bool shortDef = false;
+            std::string shortAcp = tryAcp(shortBuf, shortDef);
+            if (!shortAcp.empty() && !shortDef) return shortAcp;
+        }
+    }
+    return WideToUtf8(text);
+}
+
 const std::string& DllDirectory() {
     EnsureDirsInitialized();
     return g_dllDir;
+}
+
+const std::string& DllDirectoryAnsi() {
+    EnsureDirsInitialized();
+    return g_dllDirAnsi;
 }
 
 const std::string& SubPluginDirectory() {
@@ -175,17 +265,49 @@ std::string IniPath() {
 void InitLog() {
     std::lock_guard<std::mutex> lk(g_logMx);
     if (g_logFile) return;
-    const std::string path     = DllDirectory() + "\\mhw_rng.log";
-    const std::string prevPath = DllDirectory() + "\\mhw_rng.prev.log";
-    ::MoveFileExA(path.c_str(), prevPath.c_str(), MOVEFILE_REPLACE_EXISTING);
-    fopen_s(&g_logFile, path.c_str(), "w");
+    const std::wstring dir = Utf8ToWide(DllDirectory());
+    std::wstring path = dir + L"\\mhw_rng.log";
+    std::wstring prevPath = dir + L"\\mhw_rng.prev.log";
+    ::MoveFileExW(path.c_str(), prevPath.c_str(), MOVEFILE_REPLACE_EXISTING);
+    errno_t openRc = _wfopen_s(&g_logFile, path.c_str(), L"w");
+    bool usingFallback = false;
+    if (!g_logFile) {
+        const DWORD envLength = ::GetEnvironmentVariableW(L"LOCALAPPDATA", nullptr, 0U);
+        if (envLength > 1U && envLength <= 32768U) {
+            std::wstring localAppData(envLength, L'\0');
+            const DWORD written = ::GetEnvironmentVariableW(L"LOCALAPPDATA", localAppData.data(), envLength);
+            if (written > 0U && written < envLength) {
+                localAppData.resize(written);
+                const std::wstring fallbackDir = localAppData + L"\\mhw_rng";
+                if (::CreateDirectoryW(fallbackDir.c_str(), nullptr) || ::GetLastError() == ERROR_ALREADY_EXISTS) {
+                    path = fallbackDir + L"\\mhw_rng.log";
+                    prevPath = fallbackDir + L"\\mhw_rng.prev.log";
+                    ::MoveFileExW(path.c_str(), prevPath.c_str(), MOVEFILE_REPLACE_EXISTING);
+                    openRc = _wfopen_s(&g_logFile, path.c_str(), L"w");
+                    usingFallback = (g_logFile != nullptr);
+                }
+            }
+        }
+    }
     if (g_logFile) {
         SYSTEMTIME st{};
         ::GetLocalTime(&st);
         std::fprintf(g_logFile,
-                     "=== MHW RNG Microkernel v3.3 (mhw_rng.dll) started %04d-%02d-%02d %02d:%02d:%02d ===\n",
+                     "=== MHW RNG Microkernel v3.7 (mhw_rng.dll) started %04d-%02d-%02d %02d:%02d:%02d ===\n",
                      st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+        if (usingFallback) {
+            const std::string pathUtf8 = WideToUtf8(path);
+            std::fprintf(g_logFile, "[kernel] log: primary path unavailable; using '%s'\n", pathUtf8.c_str());
+        }
         std::fflush(g_logFile);
+    } else {
+        char diag[512]{};
+        const std::string pathUtf8 = WideToUtf8(path);
+        std::snprintf(diag, sizeof(diag),
+                      "[mhw_rng] failed to open log '%s' (_wfopen_s=%d, winerr=%lu)\n",
+                      pathUtf8.c_str(), static_cast<int>(openRc),
+                      static_cast<unsigned long>(::GetLastError()));
+        ::OutputDebugStringA(diag);
     }
 }
 
@@ -337,10 +459,13 @@ Config LoadConfig() {
     Config cfg{};
     FILE* f = nullptr;
     const std::string path = IniPath();
-    fopen_s(&f, path.c_str(), "r");
+    const std::wstring widePath = Utf8ToWide(path);
+    const errno_t openRc = _wfopen_s(&f, widePath.c_str(), L"r");
     if (!f) {
-        Log("config: %s not found, using defaults (seed=0x%llX, takeover=%d)",
+        Log("config: failed to open %s (_wfopen_s=%d, winerr=%lu), using defaults (seed=0x%llX, takeover=%d)",
             path.c_str(),
+            static_cast<int>(openRc),
+            static_cast<unsigned long>(::GetLastError()),
             static_cast<unsigned long long>(cfg.masterSeed),
             cfg.takeoverOnBoot ? 1 : 0);
         return cfg;

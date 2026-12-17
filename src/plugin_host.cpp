@@ -133,6 +133,7 @@ struct InFlightHostGuard {
 };
 
 std::string                      g_subPluginDir;
+std::string                      g_subPluginDirAnsi;
 std::string                      g_hotloadDir;
 ChatPrintSinkFn                  g_chatSink      = nullptr;
 AsyncChatSinkFn                  g_asyncChatSink = nullptr;
@@ -265,16 +266,16 @@ std::string DeriveShortNameFromFilename(const std::string& fileName) {
 
 void CleanupStaleShadowFiles() {
     if (g_hotloadDir.empty()) return;
-    const std::string pattern = g_hotloadDir + "\\*.dll";
-    WIN32_FIND_DATAA fd{};
-    HANDLE hFind = ::FindFirstFileA(pattern.c_str(), &fd);
+    const std::wstring pattern = app::Utf8ToWide(g_hotloadDir + "\\*.dll");
+    WIN32_FIND_DATAW fd{};
+    HANDLE hFind = ::FindFirstFileW(pattern.c_str(), &fd);
     if (hFind == INVALID_HANDLE_VALUE) return;
     do {
         if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
-            const std::string full = g_hotloadDir + "\\" + fd.cFileName;
-            ::DeleteFileA(full.c_str()); // Silently succeeds if unmapped, ignored if still mapped
+            const std::wstring full = app::Utf8ToWide(g_hotloadDir) + L"\\" + fd.cFileName;
+            ::DeleteFileW(full.c_str()); // Silently succeeds if unmapped, ignored if still mapped
         }
-    } while (::FindNextFileA(hFind, &fd));
+    } while (::FindNextFileW(hFind, &fd));
     ::FindClose(hFind);
 }
 
@@ -610,7 +611,7 @@ void UnloadByIdLifecycleLocked(MhwRngPluginId targetId) {
         ::FreeLibrary(p.module);
     }
     if (!p.shadowPath.empty()) {
-        ::DeleteFileA(p.shadowPath.c_str());
+        ::DeleteFileW(app::Utf8ToWide(p.shadowPath).c_str());
     }
     app::Log("plugin_host: unloaded plugin '%s' (id=%u)", p.shortName.c_str(), p.id);
 }
@@ -618,9 +619,11 @@ void UnloadByIdLifecycleLocked(MhwRngPluginId targetId) {
 bool LoadDllPathLifecycleLocked(const std::string& fullDllPath,
                                 const std::string& fileName,
                                 std::string& outMsg) {
-    ::CreateDirectoryA(g_subPluginDir.c_str(), nullptr);
-    ::CreateDirectoryA(g_hotloadDir.c_str(), nullptr);
-    ::SetFileAttributesA(g_hotloadDir.c_str(), FILE_ATTRIBUTE_HIDDEN);
+    const std::wstring subPluginDirWide = app::Utf8ToWide(g_subPluginDir);
+    const std::wstring hotloadDirWide = app::Utf8ToWide(g_hotloadDir);
+    ::CreateDirectoryW(subPluginDirWide.c_str(), nullptr);
+    ::CreateDirectoryW(hotloadDirWide.c_str(), nullptr);
+    ::SetFileAttributesW(hotloadDirWide.c_str(), FILE_ATTRIBUTE_HIDDEN);
     CleanupStaleShadowFiles();
 
     const bool en = app::IsEnglish();
@@ -630,15 +633,23 @@ bool LoadDllPathLifecycleLocked(const std::string& fullDllPath,
                   baseShort.c_str(), g_shadowGen++, ::GetCurrentProcessId());
     const std::string shadowPath = g_hotloadDir + "\\" + shadowName;
 
-    if (!::CopyFileA(fullDllPath.c_str(), shadowPath.c_str(), FALSE)) {
+    const std::wstring fullDllPathWide = app::Utf8ToWide(fullDllPath);
+    const std::wstring shadowPathWide = app::Utf8ToWide(shadowPath);
+    if (!::CopyFileW(fullDllPathWide.c_str(), shadowPathWide.c_str(), FALSE)) {
+        const DWORD err = ::GetLastError();
         outMsg = (en ? "Failed to read plugin file: " : u8"无法读取插件文件: ") + fileName;
+        app::Log("plugin_host: CopyFileW failed source='%s' shadow='%s' error=%lu",
+                 fullDllPath.c_str(), shadowPath.c_str(), static_cast<unsigned long>(err));
         return false;
     }
 
-    HMODULE mod = ::LoadLibraryA(shadowPath.c_str());
+    HMODULE mod = ::LoadLibraryW(shadowPathWide.c_str());
     if (!mod) {
-        ::DeleteFileA(shadowPath.c_str());
+        const DWORD err = ::GetLastError();
+        ::DeleteFileW(shadowPathWide.c_str());
         outMsg = (en ? "LoadLibrary failed: " : u8"LoadLibrary 失败: ") + fileName;
+        app::Log("plugin_host: LoadLibraryW failed shadow='%s' error=%lu",
+                 shadowPath.c_str(), static_cast<unsigned long>(err));
         return false;
     }
 
@@ -648,7 +659,7 @@ bool LoadDllPathLifecycleLocked(const std::string& fullDllPath,
 
     if (!fnGetInfo || !fnInit) {
         ::FreeLibrary(mod);
-        ::DeleteFileA(shadowPath.c_str());
+        ::DeleteFileW(shadowPathWide.c_str());
         outMsg = (en ? "Not a valid RNG plugin (missing exports): " : u8"非标准 RNG 插件(缺少导出入口): ") + fileName;
         return false;
     }
@@ -656,14 +667,14 @@ bool LoadDllPathLifecycleLocked(const std::string& fullDllPath,
     const MhwRngPluginDescriptor* desc = InvokePluginGetInfoSEH(fnGetInfo);
     if (!desc || desc->targetApiVersion != kMhwRngApiVersion || !desc->shortName || desc->shortName[0] == '\0') {
         ::FreeLibrary(mod);
-        ::DeleteFileA(shadowPath.c_str());
+        ::DeleteFileW(shadowPathWide.c_str());
         outMsg = (en ? "Plugin API version mismatch: " : u8"插件 API 版本不匹配: ") + fileName;
         return false;
     }
 
     if (!ValidateDeclaredShortName(desc->shortName)) {
         ::FreeLibrary(mod);
-        ::DeleteFileA(shadowPath.c_str());
+        ::DeleteFileW(shadowPathWide.c_str());
         outMsg = (en ? "Invalid plugin shortName (must be 1..24 lowercase [a-z_], not 'kernel'): "
                      : u8"插件 shortName 无效 (仅允许 1..24 位小写字母和下划线，且不能为 kernel): ") +
                  std::string(desc->shortName);
@@ -760,11 +771,11 @@ bool LoadDllPathLifecycleLocked(const std::string& fullDllPath,
 // ============================================================================
 
 const char* __fastcall Host_GetRootPluginDir() {
-    return app::DllDirectory().c_str();
+    return app::DllDirectoryAnsi().c_str();
 }
 
 const char* __fastcall Host_GetSubPluginDir() {
-    return g_subPluginDir.c_str();
+    return g_subPluginDirAnsi.c_str();
 }
 
 void __cdecl Host_Log(MhwRngPluginId selfId, const char* fmt, ...) {
@@ -1216,8 +1227,10 @@ void Init(std::uintptr_t exeBase,
           ChatPrintSinkFn chatSink,
           AsyncChatSinkFn asyncChatSink) {
     std::lock_guard<std::recursive_mutex> lk(g_lifecycleMx);
-    g_subPluginDir  = subPluginDir;
-    g_hotloadDir    = subPluginDir + "\\.hotload";
+    const std::wstring subWide = app::Utf8ToWide(subPluginDir);
+    g_subPluginDir     = subWide.empty() ? subPluginDir : app::WideToUtf8(subWide);
+    g_subPluginDirAnsi = subWide.empty() ? g_subPluginDir : app::WideToAnsiPath(subWide);
+    g_hotloadDir       = g_subPluginDir + "\\.hotload";
     g_chatSink      = chatSink;
     g_asyncChatSink = asyncChatSink;
 
@@ -1351,16 +1364,21 @@ std::size_t LoadAllFromDirectory() {
     if (g_subPluginDir.empty()) return 0U;
 
     const std::string pattern = g_subPluginDir + "\\*.dll";
-    WIN32_FIND_DATAA fd{};
-    HANDLE hFind = ::FindFirstFileA(pattern.c_str(), &fd);
-    if (hFind == INVALID_HANDLE_VALUE) return 0U;
+    const std::wstring patternWide = app::Utf8ToWide(pattern);
+    WIN32_FIND_DATAW fd{};
+    HANDLE hFind = ::FindFirstFileW(patternWide.c_str(), &fd);
+    if (hFind == INVALID_HANDLE_VALUE) {
+        app::Log("plugin_host: no plugin directory or FindFirstFileW failed pattern='%s' error=%lu",
+                 pattern.c_str(), static_cast<unsigned long>(::GetLastError()));
+        return 0U;
+    }
 
     std::vector<std::string> dllNames;
     do {
         if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
-            dllNames.emplace_back(fd.cFileName);
+            dllNames.emplace_back(app::WideToUtf8(fd.cFileName));
         }
-    } while (::FindNextFileA(hFind, &fd));
+    } while (::FindNextFileW(hFind, &fd));
     ::FindClose(hFind);
 
     std::sort(dllNames.begin(), dllNames.end());
@@ -1405,7 +1423,8 @@ bool LoadOrReloadSingle(const std::string& nameOrFile, std::string& outMsg) {
     };
     for (const std::string& fn : cands) {
         const std::string full = g_subPluginDir + "\\" + fn;
-        const DWORD attr = ::GetFileAttributesA(full.c_str());
+        const std::wstring fullWide = app::Utf8ToWide(full);
+        const DWORD attr = ::GetFileAttributesW(fullWide.c_str());
         if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0) {
             return LoadDllPathLifecycleLocked(full, fn, outMsg);
         }

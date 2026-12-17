@@ -1576,10 +1576,10 @@ void ComputePanelLayout(UINT bbW, UINT bbH, float& outScale,
     outH = ph;
 }
 
-void RenderD3D11(std::uintptr_t exeBase,
-                 std::uintptr_t d3dRender,
-                 bool drawConsole,
-                 const peer_beacon::VideoMarkFrame& markFrame) {
+void RenderD3D11Locked(std::uintptr_t exeBase,
+                       std::uintptr_t d3dRender,
+                       bool drawConsole,
+                       const peer_beacon::VideoMarkFrame& markFrame) {
     if (*reinterpret_cast<const std::uint8_t*>(d3dRender + mhw::kOffD3DOccludedByte) != 0) return;
     if (*reinterpret_cast<const std::uint32_t*>(d3dRender + mhw::kOffD3DSwapChainCount) == 0U) return;
 
@@ -1587,9 +1587,6 @@ void RenderD3D11(std::uintptr_t exeBase,
     auto* ctx  = *reinterpret_cast<ID3D11DeviceContext* const*>(d3dRender + mhw::kOffD3DContext11);
     auto* swap = *reinterpret_cast<IDXGISwapChain* const*>(d3dRender + mhw::kOffD3DSwapChain11);
     if (!dev || !ctx || !swap) return;
-
-    auto* cs = reinterpret_cast<LPCRITICAL_SECTION>(d3dRender + mhw::kOffD3DPresentLock);
-    ::EnterCriticalSection(cs);
 
     ID3D11Texture2D* backBuf = nullptr;
     if (SUCCEEDED(swap->GetBuffer(0, IID_PPV_ARGS(&backBuf))) && backBuf) {
@@ -1764,13 +1761,25 @@ void RenderD3D11(std::uintptr_t exeBase,
         backBuf->Release();
     }
 
-    ::LeaveCriticalSection(cs);
 }
 
-void RenderD3D12(std::uintptr_t exeBase,
+void RenderD3D11(std::uintptr_t exeBase,
                  std::uintptr_t d3dRender,
                  bool drawConsole,
                  const peer_beacon::VideoMarkFrame& markFrame) {
+    auto* cs = reinterpret_cast<LPCRITICAL_SECTION>(d3dRender + mhw::kOffD3DPresentLock);
+    ::EnterCriticalSection(cs);
+    __try {
+        RenderD3D11Locked(exeBase, d3dRender, drawConsole, markFrame);
+    } __finally {
+        ::LeaveCriticalSection(cs);
+    }
+}
+
+void RenderD3D12Locked(std::uintptr_t exeBase,
+                       std::uintptr_t d3dRender,
+                       bool drawConsole,
+                       const peer_beacon::VideoMarkFrame& markFrame) {
     if (*reinterpret_cast<const std::uint8_t*>(d3dRender + mhw::kOffD3DOccludedByte) != 0) return;
     if (*reinterpret_cast<const std::uint32_t*>(d3dRender + mhw::kOffD3DSwapChainCount) == 0U) return;
 
@@ -1780,27 +1789,21 @@ void RenderD3D12(std::uintptr_t exeBase,
     auto* rtvHeap = *reinterpret_cast<ID3D12DescriptorHeap* const*>(d3dRender + mhw::kOffD3DRtvHeap12);
     if (!dev || !queue || !swap || !rtvHeap) return;
 
-    auto* cs = reinterpret_cast<LPCRITICAL_SECTION>(d3dRender + mhw::kOffD3DPresentLock);
-    ::EnterCriticalSection(cs);
-
     BOOL fsState = FALSE;
     swap->GetFullscreenState(&fsState, nullptr);
     const bool curFs  = (fsState != FALSE);
     const bool prevFs = (*reinterpret_cast<const std::uint8_t*>(d3dRender + mhw::kOffD3DFullscreenLatch) != 0);
     if (curFs != prevFs) {
         g_d3d12.waitForIdle();
-        ::LeaveCriticalSection(cs);
         return;
     }
 
     const UINT bbIdx = swap->GetCurrentBackBufferIndex();
     if (bbIdx >= 3U) {
-        ::LeaveCriticalSection(cs);
         return;
     }
     auto* backBuf = *reinterpret_cast<ID3D12Resource* const*>(d3dRender + mhw::kOffD3DBackBuffers12 + bbIdx * 8U);
     if (!backBuf) {
-        ::LeaveCriticalSection(cs);
         return;
     }
 
@@ -1970,7 +1973,19 @@ void RenderD3D12(std::uintptr_t exeBase,
         }
     }
 
-    ::LeaveCriticalSection(cs);
+}
+
+void RenderD3D12(std::uintptr_t exeBase,
+                 std::uintptr_t d3dRender,
+                 bool drawConsole,
+                 const peer_beacon::VideoMarkFrame& markFrame) {
+    auto* cs = reinterpret_cast<LPCRITICAL_SECTION>(d3dRender + mhw::kOffD3DPresentLock);
+    ::EnterCriticalSection(cs);
+    __try {
+        RenderD3D12Locked(exeBase, d3dRender, drawConsole, markFrame);
+    } __finally {
+        ::LeaveCriticalSection(cs);
+    }
 }
 
 bool IsDx12ActiveSEH(std::uintptr_t exeBase) noexcept {
