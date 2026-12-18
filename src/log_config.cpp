@@ -1,6 +1,7 @@
 #include "log_config.h"
 
 #include <windows.h>
+#include <share.h>
 #include <atomic>
 #include <cctype>
 #include <cstdarg>
@@ -12,7 +13,7 @@
 namespace app {
 namespace {
 
-FILE*                      g_logFile = nullptr;
+HANDLE                     g_logFile = INVALID_HANDLE_VALUE;
 std::mutex                 g_logMx;
 std::string                g_dllDir;
 std::string                g_dllDirAnsi;
@@ -262,16 +263,61 @@ std::string IniPath() {
     return DllDirectory() + "\\mhw_rng.ini";
 }
 
+HANDLE OpenSharedLogFile(const std::wstring& path) noexcept {
+    return ::CreateFileW(
+        path.c_str(),
+        GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        CREATE_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+}
+
+void WriteLogRawLocked(const char* data, std::size_t len) noexcept {
+    if (g_logFile == INVALID_HANDLE_VALUE || !data || len == 0U) return;
+    std::size_t writtenTotal = 0U;
+    while (writtenTotal < len) {
+        const std::size_t rem = len - writtenTotal;
+        const DWORD chunk = (rem > 0x40000000U) ? 0x40000000U : static_cast<DWORD>(rem);
+        DWORD written = 0U;
+        if (!::WriteFile(g_logFile, data + writtenTotal, chunk, &written, nullptr) || written == 0U) {
+            break;
+        }
+        writtenTotal += written;
+    }
+}
+
+void WriteLogLineLocked(const char* prefix, const char* body) {
+    if (g_logFile == INVALID_HANDLE_VALUE) return;
+    const std::size_t pLen = prefix ? std::strlen(prefix) : 0U;
+    const std::size_t bLen = body ? std::strlen(body) : 0U;
+    std::string line;
+    line.reserve(pLen + bLen + 2U);
+    if (pLen > 0U) line.append(prefix, pLen);
+    if (bLen > 0U) {
+        for (std::size_t i = 0U; i < bLen; ++i) {
+            if (body[i] == '\n' && (i == 0U || body[i - 1U] != '\r')) {
+                line.push_back('\r');
+            }
+            line.push_back(body[i]);
+        }
+    }
+    line.append("\r\n", 2U);
+    WriteLogRawLocked(line.data(), line.size());
+}
+
 void InitLog() {
     std::lock_guard<std::mutex> lk(g_logMx);
-    if (g_logFile) return;
+    if (g_logFile != INVALID_HANDLE_VALUE) return;
     const std::wstring dir = Utf8ToWide(DllDirectory());
     std::wstring path = dir + L"\\mhw_rng.log";
     std::wstring prevPath = dir + L"\\mhw_rng.prev.log";
     ::MoveFileExW(path.c_str(), prevPath.c_str(), MOVEFILE_REPLACE_EXISTING);
-    errno_t openRc = _wfopen_s(&g_logFile, path.c_str(), L"w");
+    g_logFile = OpenSharedLogFile(path);
+    DWORD lastErr = (g_logFile == INVALID_HANDLE_VALUE) ? ::GetLastError() : ERROR_SUCCESS;
     bool usingFallback = false;
-    if (!g_logFile) {
+    if (g_logFile == INVALID_HANDLE_VALUE) {
         const DWORD envLength = ::GetEnvironmentVariableW(L"LOCALAPPDATA", nullptr, 0U);
         if (envLength > 1U && envLength <= 32768U) {
             std::wstring localAppData(envLength, L'\0');
@@ -283,66 +329,88 @@ void InitLog() {
                     path = fallbackDir + L"\\mhw_rng.log";
                     prevPath = fallbackDir + L"\\mhw_rng.prev.log";
                     ::MoveFileExW(path.c_str(), prevPath.c_str(), MOVEFILE_REPLACE_EXISTING);
-                    openRc = _wfopen_s(&g_logFile, path.c_str(), L"w");
-                    usingFallback = (g_logFile != nullptr);
+                    g_logFile = OpenSharedLogFile(path);
+                    lastErr = (g_logFile == INVALID_HANDLE_VALUE) ? ::GetLastError() : ERROR_SUCCESS;
+                    usingFallback = (g_logFile != INVALID_HANDLE_VALUE);
                 }
             }
         }
     }
-    if (g_logFile) {
+    if (g_logFile != INVALID_HANDLE_VALUE) {
         SYSTEMTIME st{};
         ::GetLocalTime(&st);
-        std::fprintf(g_logFile,
-                     "=== MHW RNG Microkernel v3.7 (mhw_rng.dll) started %04d-%02d-%02d %02d:%02d:%02d ===\n",
-                     st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+        char hdr[160]{};
+        std::snprintf(hdr, sizeof(hdr),
+                      "=== MHW RNG Microkernel v3.7 (mhw_rng.dll) started %04d-%02d-%02d %02d:%02d:%02d ===",
+                      st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+        WriteLogLineLocked(nullptr, hdr);
         if (usingFallback) {
             const std::string pathUtf8 = WideToUtf8(path);
-            std::fprintf(g_logFile, "[kernel] log: primary path unavailable; using '%s'\n", pathUtf8.c_str());
+            std::string note = "[kernel] log: primary path unavailable; using '" + pathUtf8 + "'";
+            WriteLogLineLocked(nullptr, note.c_str());
         }
-        std::fflush(g_logFile);
     } else {
         char diag[512]{};
         const std::string pathUtf8 = WideToUtf8(path);
         std::snprintf(diag, sizeof(diag),
-                      "[mhw_rng] failed to open log '%s' (_wfopen_s=%d, winerr=%lu)\n",
-                      pathUtf8.c_str(), static_cast<int>(openRc),
-                      static_cast<unsigned long>(::GetLastError()));
+                      "[mhw_rng] failed to open log '%s' (CreateFileW winerr=%lu)\n",
+                      pathUtf8.c_str(),
+                      static_cast<unsigned long>(lastErr));
         ::OutputDebugStringA(diag);
     }
 }
 
 void CloseLog() {
     std::lock_guard<std::mutex> lk(g_logMx);
-    if (g_logFile) {
-        std::fclose(g_logFile);
-        g_logFile = nullptr;
+    if (g_logFile != INVALID_HANDLE_VALUE) {
+        ::CloseHandle(g_logFile);
+        g_logFile = INVALID_HANDLE_VALUE;
     }
 }
 
 void Log(const char* fmt, ...) {
     std::lock_guard<std::mutex> lk(g_logMx);
-    if (!g_logFile) return;
+    if (g_logFile == INVALID_HANDLE_VALUE || !fmt) return;
     SYSTEMTIME st{};
     ::GetLocalTime(&st);
-    std::fprintf(g_logFile, "[%02d:%02d:%02d.%03d] [kernel] ",
-                 st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+    char prefix[40]{};
+    std::snprintf(prefix, sizeof(prefix), "[%02d:%02d:%02d.%03d] [kernel] ",
+                  st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+
+    char stackBuf[1024]{};
     va_list ap;
     va_start(ap, fmt);
-    std::vfprintf(g_logFile, fmt, ap);
+    va_list apCopy;
+    va_copy(apCopy, ap);
+    const int needed = std::vsnprintf(stackBuf, sizeof(stackBuf), fmt, ap);
     va_end(ap);
-    std::fputc('\n', g_logFile);
-    std::fflush(g_logFile);
+
+    if (needed >= 0 && static_cast<std::size_t>(needed) < sizeof(stackBuf)) {
+        va_end(apCopy);
+        WriteLogLineLocked(prefix, stackBuf);
+        return;
+    }
+    if (needed > 0) {
+        std::string heapBuf(static_cast<std::size_t>(needed) + 1U, '\0');
+        std::vsnprintf(heapBuf.data(), heapBuf.size(), fmt, apCopy);
+        va_end(apCopy);
+        heapBuf.resize(static_cast<std::size_t>(needed));
+        WriteLogLineLocked(prefix, heapBuf.c_str());
+        return;
+    }
+    va_end(apCopy);
 }
 
 void LogPlugin(const char* pluginTag, const char* msg) {
     std::lock_guard<std::mutex> lk(g_logMx);
-    if (!g_logFile) return;
+    if (g_logFile == INVALID_HANDLE_VALUE) return;
     SYSTEMTIME st{};
     ::GetLocalTime(&st);
-    std::fprintf(g_logFile, "[%02d:%02d:%02d.%03d] [plugin:%s] %s\n",
-                 st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
-                 pluginTag ? pluginTag : "?", msg ? msg : "");
-    std::fflush(g_logFile);
+    char prefix[128]{};
+    std::snprintf(prefix, sizeof(prefix), "[%02d:%02d:%02d.%03d] [plugin:%s] ",
+                  st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
+                  pluginTag ? pluginTag : "?");
+    WriteLogLineLocked(prefix, msg ? msg : "");
 }
 
 bool ParseU64Auto(const char* str, std::uint64_t& outVal) noexcept {
@@ -457,14 +525,13 @@ bool IsEnglish() noexcept {
 
 Config LoadConfig() {
     Config cfg{};
-    FILE* f = nullptr;
     const std::string path = IniPath();
     const std::wstring widePath = Utf8ToWide(path);
-    const errno_t openRc = _wfopen_s(&f, widePath.c_str(), L"r");
+    FILE* f = _wfsopen(widePath.c_str(), L"r", _SH_DENYNO);
     if (!f) {
-        Log("config: failed to open %s (_wfopen_s=%d, winerr=%lu), using defaults (seed=0x%llX, takeover=%d)",
+        Log("config: failed to open %s (errno=%d, winerr=%lu), using defaults (seed=0x%llX, takeover=%d)",
             path.c_str(),
-            static_cast<int>(openRc),
+            errno,
             static_cast<unsigned long>(::GetLastError()),
             static_cast<unsigned long long>(cfg.masterSeed),
             cfg.takeoverOnBoot ? 1 : 0);

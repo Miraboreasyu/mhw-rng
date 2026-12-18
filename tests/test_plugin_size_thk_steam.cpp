@@ -990,6 +990,115 @@ bool RunSuite_PluginThk(TestEnv& env) {
             host->SetEngineMode(prevMode);
             *reinterpret_cast<std::uint32_t*>(monFatalis + 0x12280U) = 101U;
             std::printf("[OK] Companion service `mhw.thk` v1 (SHA-256, body/tags/cmds snapshot, in-memory ApplyConfig, error isolation) verified!\n");
+
+            // (8) Regression: OBSERVE / SELECTIVE telemetry must NEVER poison `baseSlot` PRNG state to all-zero,
+            //     and `rng_thk` Post-hook natural observation must preserve true vanilla rolls on unmatched nodes
+            //     (e.g., Fatalis P3 `node19` 5% pin vs 95% ENDR) while still tracking `prev=` natural moves!
+            {
+                alignas(16) static SynThkSegment node19[20]{};
+                node19[8].InitRandom(0x40, 5,  55, 270); // l2_new_catch_attack_start (5%)
+                node19[9].InitRandom(0x80, 95, -1, -1);  // ENDR (95%)
+                node19[16].InitEndSentinel(19);
+
+                // Seed mock vanilla `MtRandom::sInstance` so real vanilla `MtRandom::nrand` in
+                // `ObserveOnly`/`Selective` mode has authentic non-zero xorshift128 state (like live MHW).
+                sInst[0] = 0x12345678U;
+                sInst[1] = 0x9ABCDEF0U;
+                sInst[2] = 0x0FEDCBA9U;
+                sInst[3] = 0x87654321U;
+
+                plugin_host::DispatchPluginSubcommand("thk", {"clear"}, "clear");
+                MhwRng_ResetEpoch();
+
+                // Touch `baseSlot` `(0x1339C8C, 0)` in BOTH `ObserveOnly` (`RecordSlotTelemetry`)
+                // and `Selective` (`slotBypass`) WITHOUT resetting epoch afterwards!
+                host->SetEngineMode(kMhwRngModeObserveOnly);
+                (void)runThkNode(true, 0, 0, -1, 8, node19);
+                host->SetEngineMode(kMhwRngModeSelective);
+                (void)runThkNode(true, 0, 0, -1, 8, node19);
+
+                // Load a `prev=` preset (`AnyActiveRuleNeedsNaturalMoves() == true`) that leaves `node19` & `node12` unmatched
+                // and forces `node75` to `55:185` (seg 4) ONLY when the immediately preceding natural move was `55:172`.
+                const std::string prevObsPreset =
+                    "name = reg_zero_state_prev_obs\n"
+                    "rule mon=101 d=0 f=0 node=75 seg0=1 prev=55:172 -> 55:185\n";
+                if (!thkSvc->ApplyConfig("reg_zero_state_prev_obs", prevObsPreset.c_str(), "", "", errBuf, sizeof(errBuf))) {
+                    std::printf("FAIL [thk-reg-zerostate]: ApplyConfig failed: %s\n", errBuf);
+                    return false;
+                }
+
+                // Selective mode: `node19` (5% pin vs 95% ENDR) must NOT lock to seg 8 (0x00000000)!
+                int selPin = 0, selEndr = 0;
+                for (int k = 0; k < 100; ++k) {
+                    const std::int32_t s = runThkNode(true, 0, 0, -1, 8, node19);
+                    if (s == 8) ++selPin;
+                    else if (s == 9) ++selEndr;
+                    else {
+                        std::printf("FAIL [thk-reg-zerostate]: Selective node19 got unexpected seg %d!\n", s);
+                        return false;
+                    }
+                }
+                if (selEndr < 70) {
+                    std::printf("FAIL [thk-reg-zerostate]: Selective node19 skewed/locked (pin=%d endr=%d)!\n",
+                                selPin, selEndr);
+                    return false;
+                }
+
+                // Verify Post-hook natural move tracking actually fires `prev=55:172` after a natural `55:172` on `node12`!
+                bool observedPrevTrigger = false;
+                for (int k = 0; k < 64; ++k) {
+                    const std::int32_t nat = runThkNode(true, 0, 0, -1, 1, node12);
+                    if (nat == 1) { // Natural `55:172`
+                        const std::int32_t next = runThkNode(true, 0, 0, -1, 1, node75);
+                        if (next != 4) { // `node75[4]` == `55:185`
+                            std::printf("FAIL [thk-reg-zerostate]: Post-hook prev=55:172 did not trigger on node75 (got seg %d, exp 4)!\n",
+                                        next);
+                            return false;
+                        }
+                        observedPrevTrigger = true;
+                        break;
+                    }
+                }
+                if (!observedPrevTrigger) {
+                    std::printf("FAIL [thk-reg-zerostate]: never rolled natural 55:172 on node12 in 64 tries!\n");
+                    return false;
+                }
+
+                // Verify CaptureStateBlob/RestoreStateBlob after ObserveOnly/Selective does NOT freeze zero-state!
+                const std::uint32_t regBlobNeed = MhwRng_CaptureStateBlob(nullptr, 0U);
+                std::vector<std::uint8_t> regBlob(regBlobNeed);
+                if (regBlobNeed == 0U ||
+                    MhwRng_CaptureStateBlob(regBlob.data(), regBlobNeed) != regBlobNeed ||
+                    !MhwRng_RestoreStateBlob(regBlob.data(), regBlobNeed)) {
+                    std::printf("FAIL [thk-reg-zerostate]: StateBlob round-trip after ObserveOnly/Selective failed!\n");
+                    return false;
+                }
+
+                // Takeover mode (STILL same epoch after ObserveOnly + Selective + StateBlob touched `baseSlot`!):
+                // `StepSlotLocked` must derive valid non-zero PRNG state instead of returning 0 forever!
+                host->SetEngineMode(kMhwRngModeTakeover);
+                int tkPin = 0, tkEndr = 0;
+                for (int k = 0; k < 100; ++k) {
+                    const std::int32_t s = runThkNode(true, 0, 0, -1, 8, node19);
+                    if (s == 8) ++tkPin;
+                    else if (s == 9) ++tkEndr;
+                    else {
+                        std::printf("FAIL [thk-reg-zerostate]: Takeover node19 got unexpected seg %d!\n", s);
+                        return false;
+                    }
+                }
+                if (tkEndr < 70) {
+                    std::printf("FAIL [thk-reg-zerostate]: Takeover node19 locked to zero-state (pin=%d endr=%d)!\n",
+                                tkPin, tkEndr);
+                    return false;
+                }
+
+                // Restore original engine mode & clear test preset
+                host->SetEngineMode(prevMode);
+                plugin_host::DispatchPluginSubcommand("thk", {"clear"}, "clear");
+                std::printf("[OK] Zero-state PRNG poisoning & THK Post-hook natural observation regression verified (sel=%d/%d, tk=%d/%d)!\n",
+                            selPin, selEndr, tkPin, tkEndr);
+            }
         }
 
         plugin_host::DispatchPluginSubcommand("thk", {"clear"}, "clear");

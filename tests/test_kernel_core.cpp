@@ -465,6 +465,42 @@ bool RunSuite_KernelSelective(TestEnv& env) {
         std::printf("[OK] Selective mode + ProtectSaveSeeds verified on real MHW 15.23 `FUN_14135d9a0`!\n");
     }
 
+    // Verify live shared-read logging while `mhw_rng.log` handle remains open
+    {
+        app::InitLog();
+        app::Log("live-shared-read-probe-%u", 20261219U);
+        const std::wstring logPath = app::Utf8ToWide(app::DllDirectory()) + L"\\mhw_rng.log";
+        const std::wstring prevPath = app::Utf8ToWide(app::DllDirectory()) + L"\\mhw_rng.prev.log";
+
+        HANDLE rd = ::CreateFileW(
+            logPath.c_str(),
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            nullptr);
+        bool readOk = false;
+        std::string content;
+        if (rd != INVALID_HANDLE_VALUE) {
+            char buf[4096]{};
+            DWORD got = 0U;
+            if (::ReadFile(rd, buf, sizeof(buf) - 1U, &got, nullptr) && got > 0U) {
+                content.assign(buf, got);
+                readOk = (content.find("live-shared-read-probe-20261219") != std::string::npos);
+            }
+            ::CloseHandle(rd);
+        }
+        app::CloseLog();
+        ::DeleteFileW(logPath.c_str());
+        ::DeleteFileW(prevPath.c_str());
+        if (!readOk) {
+            std::printf("FAIL [LiveLog]: external reader failed to read open mhw_rng.log in real time!\n");
+            return false;
+        }
+        std::printf("[OK] Live shared-read mhw_rng.log verified while writer handle stays open!\n");
+    }
+
     return true;
 }
 

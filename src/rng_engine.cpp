@@ -198,7 +198,8 @@ struct alignas(64) RngSlot {
     std::uint8_t                mode             = 0; // kMhwRngSlotMasterDerived
     std::uint8_t                sourceKind       = 0; // kMhwRngSrcUnknown
     std::uint8_t                seqEndPolicy     = 0; // kMhwRngSeqLoop
-    std::uint8_t                useHeapSeq       = 0; // 0 = inlineSeq, 1 = seqHeap
+    std::uint8_t                useHeapSeq       : 1; // 0 = inlineSeq, 1 = seqHeap
+    std::uint8_t                stateSeeded      : 1; // 1 = `state[4]` validly derived/restored for `seededEpoch`
     MhwRngPluginId              ownerPluginId    = 0;
     std::atomic<std::uint16_t>  hookChainIdxPlus1{0}; // 0 = none, >0 => chain index + 1 (base slot only)
     std::atomic<std::uint32_t>  activeCond{0};        // Base slot (condId == 0)
@@ -218,6 +219,7 @@ struct alignas(64) RngSlot {
     std::uint32_t               inlineSeq[kInlineSeqCap]{};
 };
 #pragma warning(pop)
+static_assert(sizeof(RngSlot) == 128U, "RngSlot should remain 128 bytes (2 cache lines)");
 
 inline std::uint16_t DecodeChainIdx(std::uint16_t rawPlus1) noexcept {
     return (rawPlus1 > 0U && rawPlus1 <= kMaxHookChains)
@@ -628,6 +630,7 @@ RngSlot* FindOrInsertCompositeSlot(std::uint64_t compKey) noexcept {
         s.sourceKind    = kMhwRngSrcUnknown;
         s.seqEndPolicy  = kMhwRngSeqLoop;
         s.useHeapSeq    = 0U;
+        s.stateSeeded   = 0U;
         s.ownerPluginId = kMhwRngPluginIdKernel;
         s.hookChainIdxPlus1.store(0U, std::memory_order_relaxed);
         s.activeCond.store(0U, std::memory_order_relaxed);
@@ -648,6 +651,12 @@ RngSlot* FindOrInsertCompositeSlot(std::uint64_t compKey) noexcept {
     return &s;
 }
 
+inline bool SlotStateNeedsSeed(const RngSlot& slot, std::uint64_t curEpoch) noexcept {
+    return slot.seededEpoch != curEpoch ||
+           slot.stateSeeded == 0U ||
+           (slot.state[0] | slot.state[1] | slot.state[2] | slot.state[3]) == 0U;
+}
+
 std::uint32_t __fastcall DrawDeterministicHelper(std::uint32_t callSiteRva, std::uint32_t condId) {
     const std::uint64_t compKey = MakeCompositeKey(callSiteRva, condId);
     RngSlot* slot = FindOrInsertCompositeSlot(compKey);
@@ -658,12 +667,15 @@ std::uint32_t __fastcall DrawDeterministicHelper(std::uint32_t callSiteRva, std:
 
     SlotSpinGuard g(slot->lock);
     if (slot->key.load(std::memory_order_relaxed) != compKey) return 0U;
-    if (slot->seededEpoch != curEpoch) {
+    if (SlotStateNeedsSeed(*slot, curEpoch)) {
         const std::uint64_t baseSeed = (slot->mode == kMhwRngSlotCustomSeed) ? slot->customSeed : masterSeed;
         DeriveXorshift128State(baseSeed, compKey, slot->state);
-        slot->seqCursor   = 0U;
-        slot->epochCalls  = 0ULL;
+        if (slot->seededEpoch != curEpoch) {
+            slot->seqCursor  = 0U;
+            slot->epochCalls = 0ULL;
+        }
         slot->seededEpoch = curEpoch;
+        slot->stateSeeded = 1U;
     }
     return StepMhwXorshift128(slot->state);
 }
@@ -693,15 +705,18 @@ inline std::uint32_t StepSlotLocked(RngSlot& slot,
                                     std::uint64_t compKey,
                                     std::uint64_t curEpoch,
                                     std::uint64_t masterSeed) noexcept {
-    if (slot.seededEpoch != curEpoch) {
+    if (SlotStateNeedsSeed(slot, curEpoch)) {
         if (slot.mode == kMhwRngSlotCustomSeed) {
             DeriveXorshift128State(slot.customSeed, compKey, slot.state);
         } else {
             DeriveXorshift128State(masterSeed, compKey, slot.state);
         }
-        slot.seqCursor   = 0U;
-        slot.epochCalls  = 0ULL;
+        if (slot.seededEpoch != curEpoch) {
+            slot.seqCursor  = 0U;
+            slot.epochCalls = 0ULL;
+        }
         slot.seededEpoch = curEpoch;
+        slot.stateSeeded = 1U;
     }
 
     ++slot.totalCalls;
@@ -760,8 +775,10 @@ inline void RecordSlotTelemetry(RngSlot* slot,
         slot->sourceKind = static_cast<std::uint8_t>(srcKind);
     }
     if (slot->seededEpoch != curEpoch) {
+        slot->seqCursor   = 0U;
         slot->epochCalls  = 0ULL;
         slot->seededEpoch = curEpoch;
+        slot->stateSeeded = 0U;
     }
     ++slot->totalCalls;
     ++slot->epochCalls;
@@ -1192,8 +1209,10 @@ DrawExecResult ExecuteRngDraw(MhwRngSourceKind srcKind,
                        (mhw::IsSaveSeedProtectedRva(rva) || mhw::IsSaveSeedProtectedRva(origRetRva)))))) {
                     slotBypass = true;
                     if (targetSlot->seededEpoch != curEpoch) {
+                        targetSlot->seqCursor   = 0U;
                         targetSlot->epochCalls  = 0ULL;
                         targetSlot->seededEpoch = curEpoch;
+                        targetSlot->stateSeeded = 0U;
                     }
                     ++targetSlot->totalCalls;
                     ++targetSlot->epochCalls;
@@ -1504,6 +1523,7 @@ bool RestoreSingleSlotStateInternal(const MhwRngSlotState& st, std::uint64_t tar
             slot->state[3] = 0x05491333U;
         }
         slot->seededEpoch = targetEpoch;
+        slot->stateSeeded = 1U;
     }
     if ((flags & kMhwRngRestoreSeqCursor) != 0U) {
         slot->seqCursor = st.seqCursor;
@@ -1545,9 +1565,10 @@ void Shutdown() {
         {
             SlotSpinGuard g(g_slots[i].lock);
             toFree = g_slots[i].seqHeap;
-            g_slots[i].seqHeap    = nullptr;
-            g_slots[i].useHeapSeq = 0U;
-            g_slots[i].seqLength  = 0U;
+            g_slots[i].seqHeap     = nullptr;
+            g_slots[i].useHeapSeq  = 0U;
+            g_slots[i].stateSeeded = 0U;
+            g_slots[i].seqLength   = 0U;
             g_slots[i].seqCursor  = 0U;
             g_slots[i].hookChainIdxPlus1.store(0U, std::memory_order_relaxed);
             g_slots[i].key.store(kSlotKeyEmpty, std::memory_order_relaxed);
@@ -1736,6 +1757,7 @@ bool SetCondMasterDerived(MhwRngPluginId ownerId, std::uint32_t rva, std::uint32
         slot->mode          = kMhwRngSlotMasterDerived;
         slot->ownerPluginId = ownerId;
         slot->seededEpoch   = 0ULL;
+        slot->stateSeeded   = 0U;
     }
     delete[] toFree;
     return true;
@@ -1757,6 +1779,7 @@ bool SetCondCustomSeed(MhwRngPluginId ownerId, std::uint32_t rva, std::uint32_t 
         slot->ownerPluginId = ownerId;
         slot->customSeed    = seed;
         slot->seededEpoch   = 0ULL;
+        slot->stateSeeded   = 0U;
     }
     delete[] toFree;
     return true;
@@ -1822,6 +1845,7 @@ bool SetCondSequence(MhwRngPluginId ownerId,
             slot->ownerPluginId = ownerId;
             slot->seededEpoch   = g_seedEpoch.load(std::memory_order_acquire);
             DeriveXorshift128State(g_masterSeed.load(std::memory_order_relaxed), compKey, slot->state);
+            slot->stateSeeded   = 1U;
             applied = true;
         }
     }
@@ -1887,6 +1911,7 @@ void ClearSlotAllConditions(std::uint32_t rva) noexcept {
             g_slots[i].seqLength     = 0U;
             g_slots[i].seqCursor     = 0U;
             g_slots[i].seededEpoch   = 0ULL;
+            g_slots[i].stateSeeded   = 0U;
         }
         delete[] toFree;
     }
@@ -1911,6 +1936,7 @@ void ClearRulesByOwner(MhwRngPluginId ownerId) noexcept {
                 g_slots[i].seqLength    = 0U;
                 g_slots[i].seqCursor    = 0U;
                 g_slots[i].seededEpoch  = 0ULL;
+                g_slots[i].stateSeeded  = 0U;
                 if ((k >> 32) == 0ULL) {
                     g_slots[i].activeCond.store(0U, std::memory_order_release);
                 } else {
@@ -1949,6 +1975,7 @@ bool ReleaseCondSlot(MhwRngPluginId ownerId, std::uint32_t rva, std::uint32_t co
         slot->mode          = kMhwRngSlotMasterDerived;
         slot->ownerPluginId = kMhwRngPluginIdKernel;
         slot->seededEpoch   = 0ULL;
+        slot->stateSeeded   = 0U;
         slot->key.store(kSlotKeyTombstone, std::memory_order_release);
     }
     g_activeSlotCount.fetch_sub(1U, std::memory_order_relaxed);
@@ -2342,7 +2369,12 @@ std::uint32_t CaptureStateBlob(void* outBuf, std::uint32_t bufCap) noexcept {
                 st.activeCondId = (st.condId == 0U) ? g_slots[i].activeCond.load(std::memory_order_relaxed) : 0U;
                 st.epochCalls   = g_slots[i].epochCalls;
                 st.lastValue    = g_slots[i].lastValue;
-                st.flags        = (g_slots[i].seededEpoch == capEpoch)
+                const bool hasLiveState =
+                    (g_slots[i].seededEpoch == capEpoch) &&
+                    (g_slots[i].stateSeeded != 0U) &&
+                    ((g_slots[i].state[0] | g_slots[i].state[1] |
+                      g_slots[i].state[2] | g_slots[i].state[3]) != 0U);
+                st.flags        = hasLiveState
                                       ? kMhwRngRestoreAll
                                       : (kMhwRngRestoreSeqCursor | kMhwRngRestoreActiveCond | kMhwRngRestoreCounters);
             }
@@ -2462,6 +2494,7 @@ bool RestoreStateBlob(const void* buf, std::uint32_t bufSize) noexcept {
             }
             SlotSpinGuard g(g_slots[i].lock);
             g_slots[i].seededEpoch = 0ULL;
+            g_slots[i].stateSeeded = 0U;
             g_slots[i].seqCursor   = 0U;
             g_slots[i].epochCalls  = 0ULL;
         }
@@ -3061,6 +3094,7 @@ MHW_RNG_API void MhwRng_ClearAllSlotOverrides() {
                     rng::g_slots[i].seqLength    = 0U;
                     rng::g_slots[i].seqCursor    = 0U;
                     rng::g_slots[i].seededEpoch  = 0ULL;
+                    rng::g_slots[i].stateSeeded  = 0U;
                 }
             }
             delete[] toFree;
