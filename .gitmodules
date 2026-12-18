@@ -16,3 +16,6 @@
 [submodule "plugins/crit"]
 	path = plugins/crit
 	url = https://github.com/Miraboreasyu/mhw-rng-crit.git
+[submodule "third_party/mhw_hook"]
+	path = third_party/mhw_hook
+	url = https://github.com/Miraboreasyu/mhw-hook.git

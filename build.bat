@@ -35,6 +35,7 @@ call "%VSDIR%\VC\Auxiliary\Build\vcvars64.bat" >nul 2>&1
 set "ROOT=%~dp0"
 set "SRCDIR=%ROOT%src"
 set "INCDIR=%ROOT%include"
+set "HOOKDIR=%ROOT%third_party\mhw_hook"
 set "PLUGSRC=%ROOT%plugins"
 set "OUTDIR=%ROOT%build"
 set "PLUGOUT=%OUTDIR%\mhw_rng"
@@ -51,7 +52,7 @@ cl.exe /nologo /std:c++17 /O2 /GL /GR- ^
     /W4 /WX- /EHsc /MT ^
     /D "WIN32" /D "NDEBUG" /D "_WINDOWS" /D "_USRDLL" /D "NOMINMAX" /D "MHW_RNG_EXPORTS" ^
     /utf-8 ^
-    /I "%SRCDIR%" /I "%INCDIR%" ^
+    /I "%SRCDIR%" /I "%INCDIR%" /I "%HOOKDIR%\include" ^
     "%SRCDIR%\audio_mark.cpp" ^
     "%SRCDIR%\command_router.cpp" ^
     "%SRCDIR%\console_core.cpp" ^
@@ -63,6 +64,8 @@ cl.exe /nologo /std:c++17 /O2 /GL /GR- ^
     "%SRCDIR%\peer_beacon.cpp" ^
     "%SRCDIR%\plugin_host.cpp" ^
     "%SRCDIR%\rng_engine.cpp" ^
+    "%HOOKDIR%\src\memory.cpp" ^
+    "%HOOKDIR%\src\detour.cpp" ^
     "%OUTDIR%\rng_trampolines.obj" ^
     /Fe:"%OUTDIR%\mhw_rng.dll" ^
     /Fo:"%OUTDIR%\\" ^
@@ -176,8 +179,10 @@ cl.exe /nologo /std:c++17 /O2 /GL /GR- ^
     /W4 /WX- /EHsc /MT ^
     /D "WIN32" /D "NDEBUG" /D "_WINDOWS" /D "_USRDLL" /D "NOMINMAX" ^
     /utf-8 ^
-    /I "%INCDIR%" ^
+    /I "%INCDIR%" /I "%HOOKDIR%\include" ^
     "%PLUGSRC%\crit\crit_plugin.cpp" ^
+    "%HOOKDIR%\src\memory.cpp" ^
+    "%HOOKDIR%\src\detour.cpp" ^
     /Fe:"%PLUGOUT%\rng_crit.dll" ^
     /Fo:"%OUTDIR%\\" ^
     /LD ^

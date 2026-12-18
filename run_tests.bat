@@ -22,6 +22,7 @@ call "%VSDIR%\VC\Auxiliary\Build\vcvars64.bat" >nul 2>&1
 set "ROOT=%~dp0"
 set "SRCDIR=%ROOT%src"
 set "INCDIR=%ROOT%include"
+set "HOOKDIR=%ROOT%third_party\mhw_hook"
 set "OUTDIR=%ROOT%build"
 if not exist "%OUTDIR%" mkdir "%OUTDIR%"
 
@@ -29,7 +30,7 @@ ml64.exe /nologo /c /Fo"%OUTDIR%\rng_trampolines.obj" "%SRCDIR%\rng_trampolines.
 if %ERRORLEVEL% NEQ 0 exit /b 1
 
 cl.exe /nologo /std:c++17 /O2 /MP /W4 /EHsc /MT /utf-8 /D "NOMINMAX" /D "MHW_RNG_EXPORTS" ^
-    /I "%SRCDIR%" /I "%INCDIR%" /I "%ROOT%tests" ^
+    /I "%SRCDIR%" /I "%INCDIR%" /I "%HOOKDIR%\include" /I "%ROOT%tests" ^
     "%ROOT%tests\test_main.cpp" ^
     "%ROOT%tests\test_kernel_core.cpp" ^
     "%ROOT%tests\test_sdk_v3.cpp" ^
@@ -46,6 +47,8 @@ cl.exe /nologo /std:c++17 /O2 /MP /W4 /EHsc /MT /utf-8 /D "NOMINMAX" /D "MHW_RNG
     "%SRCDIR%\peer_beacon.cpp" ^
     "%SRCDIR%\plugin_host.cpp" ^
     "%SRCDIR%\rng_engine.cpp" ^
+    "%HOOKDIR%\src\memory.cpp" ^
+    "%HOOKDIR%\src\detour.cpp" ^
     "%OUTDIR%\rng_trampolines.obj" ^
     /Fe:"%OUTDIR%\test_rng_harness.exe" ^
     /Fo:"%OUTDIR%\\" ^
