@@ -38,8 +38,42 @@ struct EchoStreamProcessor {
                                  const peer_beacon::AudioMarkPacket& pkt) noexcept;
 };
 
+struct StreamFormat {
+    bool          valid        = false;
+    bool          isFloat32    = false;
+    bool          isInt16      = false;
+    std::uint32_t sampleRate   = 0U;
+    std::uint16_t channels     = 0U;
+    std::uint16_t blockAlign   = 0U;
+    std::uint32_t bufferFrames = 0U;
+};
+
 void Init() noexcept;
 void Shutdown() noexcept;
 bool IsHooked() noexcept;
+
+// Internal state-machine & validation primitives exposed for unit testing.
+namespace detail {
+bool ParseWaveFormatEx(const void* pWaveFormatEx, StreamFormat& out) noexcept;
+bool IsWritableCommittedSpan(const void* ptr, std::size_t bytes) noexcept;
+void ResetTrackingState() noexcept;
+void OnClientInitialize(void* client,
+                        long hr,
+                        std::uint32_t streamFlags,
+                        const void* pWaveFormatEx,
+                        std::uint32_t bufferFrames) noexcept;
+void OnClientGetRenderService(void* client, long hr, void* renderClient) noexcept;
+void OnClientDestroyed(void* client) noexcept;
+void OnRenderGetBuffer(void* renderClient,
+                       long hr,
+                       std::uint32_t numFramesRequested,
+                       std::uint8_t* data) noexcept;
+void OnRenderReleaseBuffer(void* renderClient,
+                           std::uint32_t numFramesWritten,
+                           std::uint32_t flags,
+                           const peer_beacon::AudioMarkPacket& pkt,
+                           bool snapBusy) noexcept;
+void OnRenderDestroyed(void* renderClient) noexcept;
+} // namespace detail
 
 } // namespace audio_mark

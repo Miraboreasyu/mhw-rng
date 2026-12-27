@@ -2,6 +2,9 @@
 #include "audio_mark.h"
 #include "hud_mark.h"
 
+#include <audioclient.h>
+#include <ksmedia.h>
+
 bool RunSuite_KernelThreads(TestEnv& env) {
     auto* const img = env.img;
     const auto  base = env.base;
@@ -1482,6 +1485,273 @@ bool RunSuite_KernelBeacon(TestEnv& env) {
                 cleanupSynth();
                 std::printf("FAIL [AudioWm-SilentPhase]: silent phase advance/flush mismatch\n");
                 return false;
+            }
+
+            // WASAPI fail-closed tracking, pointer-reuse eviction & OS guard-page OOB immunity
+            {
+                audio_mark::detail::ResetTrackingState();
+
+                auto makeExtFloatFmt = [](std::uint32_t sr, std::uint16_t ch, std::uint16_t blockAlignOverride = 0U) {
+                    WAVEFORMATEXTENSIBLE wf{};
+                    wf.Format.wFormatTag           = WAVE_FORMAT_EXTENSIBLE;
+                    wf.Format.nChannels            = ch;
+                    wf.Format.nSamplesPerSec       = sr;
+                    wf.Format.wBitsPerSample       = 32U;
+                    wf.Format.nBlockAlign          = (blockAlignOverride != 0U)
+                                                         ? blockAlignOverride
+                                                         : static_cast<WORD>(ch * 4U);
+                    wf.Format.nAvgBytesPerSec      = sr * wf.Format.nBlockAlign;
+                    wf.Format.cbSize               = 22U;
+                    wf.Samples.wValidBitsPerSample = 32U;
+                    wf.SubFormat                   = KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
+                    return wf;
+                };
+
+                // 1) ParseWaveFormatEx rejects mismatched nBlockAlign, 24-bit PCM, >8ch, and >192kHz
+                audio_mark::StreamFormat parsed{};
+                const auto badAlign = makeExtFloatFmt(48000U, 2U, 32U);
+                if (audio_mark::detail::ParseWaveFormatEx(&badAlign, parsed)) {
+                    cleanupSynth();
+                    std::printf("FAIL [AudioWm-ParseBadAlign]: accepted mismatched nBlockAlign\n");
+                    return false;
+                }
+                WAVEFORMATEXTENSIBLE pcm24 = makeExtFloatFmt(48000U, 2U);
+                pcm24.Format.wBitsPerSample       = 24U;
+                pcm24.Format.nBlockAlign          = 6U;
+                pcm24.Samples.wValidBitsPerSample = 24U;
+                pcm24.SubFormat                   = KSDATAFORMAT_SUBTYPE_PCM;
+                if (audio_mark::detail::ParseWaveFormatEx(&pcm24, parsed)) {
+                    cleanupSynth();
+                    std::printf("FAIL [AudioWm-Parse24Bit]: accepted unsupported 24-bit PCM\n");
+                    return false;
+                }
+                const auto badCh = makeExtFloatFmt(48000U, 10U);
+                if (audio_mark::detail::ParseWaveFormatEx(&badCh, parsed)) {
+                    cleanupSynth();
+                    std::printf("FAIL [AudioWm-Parse10Ch]: accepted >8ch format\n");
+                    return false;
+                }
+                const auto ok2ch = makeExtFloatFmt(48000U, 2U);
+                if (!audio_mark::detail::ParseWaveFormatEx(&ok2ch, parsed) ||
+                    !parsed.valid || !parsed.isFloat32 || parsed.channels != 2U || parsed.blockAlign != 8U) {
+                    cleanupSynth();
+                    std::printf("FAIL [AudioWm-Parse2Ch]: rejected valid 48kHz 2ch float32 extensible\n");
+                    return false;
+                }
+
+                // 2) Untracked pre-existing IAudioRenderClient MUST fail closed (exact bug repro:
+                //    2ch buffer right before a PAGE_NOACCESS guard page, never seen by Initialize)
+                void* const guardedPages = ::VirtualAlloc(nullptr, 2U * 4096U, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+                if (!guardedPages) {
+                    cleanupSynth();
+                    std::printf("FAIL [AudioWm-GuardAlloc]: VirtualAlloc failed\n");
+                    return false;
+                }
+                auto freeGuarded = [&]() { ::VirtualFree(guardedPages, 0, MEM_RELEASE); };
+                DWORD oldGuardProt = 0U;
+                if (!::VirtualProtect(static_cast<std::uint8_t*>(guardedPages) + 4096U, 4096U, PAGE_NOACCESS, &oldGuardProt)) {
+                    freeGuarded();
+                    cleanupSynth();
+                    std::printf("FAIL [AudioWm-GuardProt]: VirtualProtect PAGE_NOACCESS failed\n");
+                    return false;
+                }
+
+                // Place a 512-frame 2ch float32 buffer (4096 bytes) flush against the PAGE_NOACCESS guard page.
+                // Any 8ch write (16384 bytes) would immediately AV into the guard page!
+                constexpr std::uint32_t kGuardFrames = 512U;
+                float* const guardBuf = reinterpret_cast<float*>(guardedPages);
+                for (std::size_t i = 0U; i < kGuardFrames * 2U; ++i) {
+                    guardBuf[i] = 0.25f * std::sin(2.0f * 3.14159265f * 440.0f * static_cast<float>(i / 2U) / 48000.0f);
+                }
+                std::vector<float> guardOrig(guardBuf, guardBuf + kGuardFrames * 2U);
+
+                void* const fakeUntrackedRender = reinterpret_cast<void*>(0x11110000ULL);
+                audio_mark::detail::OnRenderGetBuffer(fakeUntrackedRender, S_OK, kGuardFrames,
+                                                      reinterpret_cast<std::uint8_t*>(guardBuf));
+                audio_mark::detail::OnRenderReleaseBuffer(fakeUntrackedRender, kGuardFrames, 0U, pkt, false);
+                if (std::memcmp(guardBuf, guardOrig.data(), guardOrig.size() * sizeof(float)) != 0) {
+                    freeGuarded();
+                    cleanupSynth();
+                    std::printf("FAIL [AudioWm-FailClosedUntracked]: untracked render client modified buffer\n");
+                    return false;
+                }
+
+                // 3) Explicitly tracked 2ch stream processes strictly within 4096B right up to the guard page
+                void* const fakeClientA = reinterpret_cast<void*>(0x22220000ULL);
+                void* const fakeRenderA = reinterpret_cast<void*>(0x33330000ULL);
+                audio_mark::detail::OnClientInitialize(fakeClientA, S_OK, 0U, &ok2ch, kGuardFrames);
+                audio_mark::detail::OnClientGetRenderService(fakeClientA, S_OK, fakeRenderA);
+                // Warm + mark across two packets so gain ramps above 1e-6 and embeds into 2ch buffer
+                for (int pass = 0; pass < 3; ++pass) {
+                    std::memcpy(guardBuf, guardOrig.data(), guardOrig.size() * sizeof(float));
+                    audio_mark::detail::OnRenderGetBuffer(fakeRenderA, S_OK, kGuardFrames,
+                                                          reinterpret_cast<std::uint8_t*>(guardBuf));
+                    audio_mark::detail::OnRenderReleaseBuffer(fakeRenderA, kGuardFrames, 0U, pkt, false);
+                }
+                if (std::memcmp(guardBuf, guardOrig.data(), guardOrig.size() * sizeof(float)) == 0) {
+                    freeGuarded();
+                    cleanupSynth();
+                    std::printf("FAIL [AudioWm-Tracked2ChGuard]: tracked 2ch stream did not embed watermark\n");
+                    return false;
+                }
+
+                // 4) Over-capacity ReleaseBuffer (numFramesWritten > pendingFrames OR span hits guard page) must be rejected
+                std::memcpy(guardBuf, guardOrig.data(), guardOrig.size() * sizeof(float));
+                audio_mark::detail::OnRenderGetBuffer(fakeRenderA, S_OK, kGuardFrames,
+                                                      reinterpret_cast<std::uint8_t*>(guardBuf));
+                audio_mark::detail::OnRenderReleaseBuffer(fakeRenderA, kGuardFrames + 1U, 0U, pkt, false);
+                if (std::memcmp(guardBuf, guardOrig.data(), guardOrig.size() * sizeof(float)) != 0) {
+                    freeGuarded();
+                    cleanupSynth();
+                    std::printf("FAIL [AudioWm-WrittenExceedsPending]: processed frames > pendingFrames\n");
+                    return false;
+                }
+
+                // Span crossing into PAGE_NOACCESS guard page (bufferFrames=0, 600 frames requested on 512-frame page)
+                void* const fakeClientSpan = reinterpret_cast<void*>(0x22221111ULL);
+                void* const fakeRenderSpan = reinterpret_cast<void*>(0x33331111ULL);
+                audio_mark::detail::OnClientInitialize(fakeClientSpan, S_OK, 0U, &ok2ch, 0U);
+                audio_mark::detail::OnClientGetRenderService(fakeClientSpan, S_OK, fakeRenderSpan);
+                std::memcpy(guardBuf, guardOrig.data(), guardOrig.size() * sizeof(float));
+                audio_mark::detail::OnRenderGetBuffer(fakeRenderSpan, S_OK, kGuardFrames + 64U,
+                                                      reinterpret_cast<std::uint8_t*>(guardBuf));
+                audio_mark::detail::OnRenderReleaseBuffer(fakeRenderSpan, kGuardFrames + 64U, 0U, pkt, false);
+                if (std::memcmp(guardBuf, guardOrig.data(), guardOrig.size() * sizeof(float)) != 0) {
+                    freeGuarded();
+                    cleanupSynth();
+                    std::printf("FAIL [AudioWm-SpanGuard]: span crossing PAGE_NOACCESS was not rejected\n");
+                    return false;
+                }
+
+                // 5) Pointer reuse eviction: 8ch client/render released or re-initialized as unsupported MUST NOT alias 2ch buffer
+                const auto ok8ch = makeExtFloatFmt(48000U, 8U);
+                void* const reusedClient = reinterpret_cast<void*>(0x44440000ULL);
+                void* const reusedRender = reinterpret_cast<void*>(0x55550000ULL);
+                audio_mark::detail::OnClientInitialize(reusedClient, S_OK, 0U, &ok8ch, 2048U);
+                audio_mark::detail::OnClientGetRenderService(reusedClient, S_OK, reusedRender);
+                // Simulate COM Release() -> 0 on render, or re-init client with unsupported 24-bit PCM + GetService returning same render address
+                audio_mark::detail::OnClientInitialize(reusedClient, S_OK, 0U, &pcm24, 2048U);
+                audio_mark::detail::OnClientGetRenderService(reusedClient, S_OK, reusedRender);
+                std::memcpy(guardBuf, guardOrig.data(), guardOrig.size() * sizeof(float));
+                audio_mark::detail::OnRenderGetBuffer(reusedRender, S_OK, kGuardFrames,
+                                                      reinterpret_cast<std::uint8_t*>(guardBuf));
+                audio_mark::detail::OnRenderReleaseBuffer(reusedRender, kGuardFrames, 0U, pkt, false);
+                if (std::memcmp(guardBuf, guardOrig.data(), guardOrig.size() * sizeof(float)) != 0) {
+                    freeGuarded();
+                    cleanupSynth();
+                    std::printf("FAIL [AudioWm-ReuseReinitEvict]: stale 8ch binding survived unsupported re-init\n");
+                    return false;
+                }
+
+                // Re-bind as 8ch, then simulate IAudioRenderClient::Release() -> 0 and reuse on 2ch guarded buffer
+                audio_mark::detail::OnClientInitialize(reusedClient, S_OK, 0U, &ok8ch, 2048U);
+                audio_mark::detail::OnClientGetRenderService(reusedClient, S_OK, reusedRender);
+                audio_mark::detail::OnRenderDestroyed(reusedRender);
+                audio_mark::detail::OnClientDestroyed(reusedClient);
+                std::memcpy(guardBuf, guardOrig.data(), guardOrig.size() * sizeof(float));
+                audio_mark::detail::OnRenderGetBuffer(reusedRender, S_OK, kGuardFrames,
+                                                      reinterpret_cast<std::uint8_t*>(guardBuf));
+                audio_mark::detail::OnRenderReleaseBuffer(reusedRender, kGuardFrames, 0U, pkt, false);
+                if (std::memcmp(guardBuf, guardOrig.data(), guardOrig.size() * sizeof(float)) != 0) {
+                    freeGuarded();
+                    cleanupSynth();
+                    std::printf("FAIL [AudioWm-ReleaseEvict]: stale 8ch binding survived Release()->0\n");
+                    return false;
+                }
+
+                // 6) Loopback flag and failed Initialize must evict prior client format; ALREADY_INITIALIZED preserves it
+                void* const clientErr = reinterpret_cast<void*>(0x66660000ULL);
+                void* const renderErr = reinterpret_cast<void*>(0x77770000ULL);
+                audio_mark::detail::OnClientInitialize(clientErr, S_OK, 0U, &ok8ch, 2048U);
+                audio_mark::detail::OnClientInitialize(clientErr, S_OK, AUDCLNT_STREAMFLAGS_LOOPBACK, &ok2ch, kGuardFrames);
+                audio_mark::detail::OnClientGetRenderService(clientErr, S_OK, renderErr);
+                std::memcpy(guardBuf, guardOrig.data(), guardOrig.size() * sizeof(float));
+                audio_mark::detail::OnRenderGetBuffer(renderErr, S_OK, kGuardFrames,
+                                                      reinterpret_cast<std::uint8_t*>(guardBuf));
+                audio_mark::detail::OnRenderReleaseBuffer(renderErr, kGuardFrames, 0U, pkt, false);
+                if (std::memcmp(guardBuf, guardOrig.data(), guardOrig.size() * sizeof(float)) != 0) {
+                    freeGuarded();
+                    cleanupSynth();
+                    std::printf("FAIL [AudioWm-LoopbackEvict]: loopback stream was not rejected/evicted\n");
+                    return false;
+                }
+
+                audio_mark::detail::OnClientInitialize(clientErr, S_OK, 0U, &ok8ch, 2048U);
+                audio_mark::detail::OnClientInitialize(clientErr, AUDCLNT_E_UNSUPPORTED_FORMAT, 0U, &ok2ch, kGuardFrames);
+                audio_mark::detail::OnClientGetRenderService(clientErr, S_OK, renderErr);
+                std::memcpy(guardBuf, guardOrig.data(), guardOrig.size() * sizeof(float));
+                audio_mark::detail::OnRenderGetBuffer(renderErr, S_OK, kGuardFrames,
+                                                      reinterpret_cast<std::uint8_t*>(guardBuf));
+                audio_mark::detail::OnRenderReleaseBuffer(renderErr, kGuardFrames, 0U, pkt, false);
+                if (std::memcmp(guardBuf, guardOrig.data(), guardOrig.size() * sizeof(float)) != 0) {
+                    freeGuarded();
+                    cleanupSynth();
+                    std::printf("FAIL [AudioWm-FailedInitEvict]: failed Initialize did not evict prior 8ch format\n");
+                    return false;
+                }
+
+                // ALREADY_INITIALIZED preserves an existing valid 2ch registration, and SILENT flag leaves buffer untouched
+                audio_mark::detail::OnClientInitialize(clientErr, S_OK, 0U, &ok2ch, kGuardFrames);
+                audio_mark::detail::OnClientInitialize(clientErr, AUDCLNT_E_ALREADY_INITIALIZED, 0U, &ok8ch, 2048U);
+                audio_mark::detail::OnClientGetRenderService(clientErr, S_OK, renderErr);
+                std::memcpy(guardBuf, guardOrig.data(), guardOrig.size() * sizeof(float));
+                audio_mark::detail::OnRenderGetBuffer(renderErr, S_OK, kGuardFrames,
+                                                      reinterpret_cast<std::uint8_t*>(guardBuf));
+                audio_mark::detail::OnRenderReleaseBuffer(renderErr, kGuardFrames, AUDCLNT_BUFFERFLAGS_SILENT, pkt, false);
+                if (std::memcmp(guardBuf, guardOrig.data(), guardOrig.size() * sizeof(float)) != 0) {
+                    freeGuarded();
+                    cleanupSynth();
+                    std::printf("FAIL [AudioWm-SilentNoWrite]: SILENT ReleaseBuffer modified audio buffer\n");
+                    return false;
+                }
+                // Next non-silent packet should embed strictly within 2ch (proving ALREADY_INITIALIZED kept 2ch, not 8ch)
+                for (int pass = 0; pass < 3; ++pass) {
+                    std::memcpy(guardBuf, guardOrig.data(), guardOrig.size() * sizeof(float));
+                    audio_mark::detail::OnRenderGetBuffer(renderErr, S_OK, kGuardFrames,
+                                                          reinterpret_cast<std::uint8_t*>(guardBuf));
+                    audio_mark::detail::OnRenderReleaseBuffer(renderErr, kGuardFrames, 0U, pkt, false);
+                }
+                if (std::memcmp(guardBuf, guardOrig.data(), guardOrig.size() * sizeof(float)) == 0) {
+                    freeGuarded();
+                    cleanupSynth();
+                    std::printf("FAIL [AudioWm-AlreadyInitPreserve]: valid 2ch registration lost after ALREADY_INITIALIZED\n");
+                    return false;
+                }
+
+                // 7) Int16 2ch stream flush against the PAGE_NOACCESS guard page (1024 frames * 4B = 4096B)
+                WAVEFORMATEX okI16{};
+                okI16.wFormatTag      = WAVE_FORMAT_PCM;
+                okI16.nChannels       = 2U;
+                okI16.nSamplesPerSec  = 48000U;
+                okI16.wBitsPerSample  = 16U;
+                okI16.nBlockAlign     = 4U;
+                okI16.nAvgBytesPerSec = 48000U * 4U;
+                constexpr std::uint32_t kGuardFramesI16 = 1024U;
+                auto* const guardI16 = reinterpret_cast<std::int16_t*>(guardedPages);
+                for (std::size_t i = 0U; i < kGuardFramesI16 * 2U; ++i) {
+                    guardI16[i] = static_cast<std::int16_t>(
+                        8000.0 * std::sin(2.0 * 3.14159265 * 440.0 * static_cast<double>(i / 2U) / 48000.0));
+                }
+                std::vector<std::int16_t> origI16(guardI16, guardI16 + kGuardFramesI16 * 2U);
+                void* const clientI16 = reinterpret_cast<void*>(0x88880000ULL);
+                void* const renderI16 = reinterpret_cast<void*>(0x99990000ULL);
+                audio_mark::detail::OnClientInitialize(clientI16, S_OK, 0U, &okI16, kGuardFramesI16);
+                audio_mark::detail::OnClientGetRenderService(clientI16, S_OK, renderI16);
+                for (int pass = 0; pass < 3; ++pass) {
+                    std::memcpy(guardI16, origI16.data(), origI16.size() * sizeof(std::int16_t));
+                    audio_mark::detail::OnRenderGetBuffer(renderI16, S_OK, kGuardFramesI16,
+                                                          reinterpret_cast<std::uint8_t*>(guardI16));
+                    audio_mark::detail::OnRenderReleaseBuffer(renderI16, kGuardFramesI16, 0U, pkt, false);
+                }
+                if (std::memcmp(guardI16, origI16.data(), origI16.size() * sizeof(std::int16_t)) == 0) {
+                    freeGuarded();
+                    cleanupSynth();
+                    std::printf("FAIL [AudioWm-TrackedInt16Guard]: tracked int16 2ch stream did not embed watermark\n");
+                    return false;
+                }
+
+                freeGuarded();
+                audio_mark::detail::ResetTrackingState();
             }
         }
 

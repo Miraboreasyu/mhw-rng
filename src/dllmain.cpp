@@ -1679,6 +1679,25 @@ void InstallSKeyboardMoveHookWithRetry(std::uintptr_t base, const char* tag) {
              tag, reinterpret_cast<void*>(kbSite), errBuf[0] ? errBuf : "unknown");
 }
 
+DWORD WINAPI AudioInitWorker(LPVOID param) {
+    HMODULE selfRef = static_cast<HMODULE>(param);
+    __try {
+        if (!g_detaching.load(std::memory_order_acquire)) {
+            audio_mark::Init();
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        const DWORD code = ::GetExceptionCode();
+        app::Log("audio: unhandled SEH exception (code=0x%08lX) in WASAPI initializer",
+                 static_cast<unsigned long>(code));
+    }
+    // Atomically release the module reference taken before CreateThread and exit from kernel32,
+    // ensuring this worker can never outlive an unloading DLL without waiting under the loader lock.
+    if (selfRef) {
+        ::FreeLibraryAndExitThread(selfRef, 0);
+    }
+    return 0;
+}
+
 DWORD InitWorkerBody() {
     app::InitLog();
     g_cfg = app::LoadConfig();
@@ -1738,6 +1757,31 @@ DWORD InitWorkerBody() {
     if (!coreReady) {
         app::Log("init: timed out waiting for MonsterHunterWorld.exe unpack");
         return 1;
+    }
+
+    // Launch optional WASAPI post-pass on its own thread right after Phase 1 unpack so it
+    // intercepts IAudioClient::Initialize before the game boots audio, without ever being
+    // able to block Phase 2/3 chat/input/render hooks. Take a module reference before spawning
+    // so AudioInitWorker stays safely mapped until it exits via FreeLibraryAndExitThread.
+    if (!g_detaching.load(std::memory_order_acquire)) {
+        HMODULE selfRef = nullptr;
+        if (::GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                                 reinterpret_cast<LPCWSTR>(&AudioInitWorker),
+                                 &selfRef) && selfRef) {
+            app::Log("audio: launching async WASAPI post-pass initializer");
+            HANDLE audioTh = ::CreateThread(nullptr, 0, AudioInitWorker, selfRef, 0, nullptr);
+            if (audioTh) {
+                ::CloseHandle(audioTh);
+            } else {
+                const DWORD err = ::GetLastError();
+                ::FreeLibrary(selfRef);
+                app::Log("audio: failed to spawn async WASAPI initializer thread (err=%lu)",
+                         static_cast<unsigned long>(err));
+            }
+        } else {
+            app::Log("audio: failed to reference module for async WASAPI initializer (err=%lu)",
+                     static_cast<unsigned long>(::GetLastError()));
+        }
     }
 
     // Phase 2: Wait briefly for concurrent startup plugins (e.g. mhw_hfi.dll) to finish their
@@ -1824,8 +1868,6 @@ DWORD InitWorkerBody() {
             ::Sleep(200);
         }
     }
-    app::Log("audio: initializing optional WASAPI post-pass after chat/input/render hooks");
-    audio_mark::Init();
     return 0;
 }
 
